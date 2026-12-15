@@ -8,6 +8,9 @@ export default function Layout() {
         headerTintColor: '#e8eaed',
         contentStyle: { backgroundColor: '#15171a' },
       }}
-    />
+    >
+      <Stack.Screen name="index" options={{ title: 'PhoneCam' }} />
+      <Stack.Screen name="stream" options={{ title: 'Stream' }} />
+    </Stack>
   );
 }
