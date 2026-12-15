@@ -25,7 +25,7 @@
   - Release APK is 1.2 MB unsigned (the Expo one was about 36 MB). 41 JVM tests pass; `lintRelease` and `assembleRelease` pass locally.
   - Left for later milestones: QR Pair screen, Keystore + DataStore key storage (M5, no PC pairing UI exists yet); screen-dim, battery exemption request, camera controls (M9).
 
-- **M3 (in review):** PC receive, decode, preview.
+- **M3 (merged; owner tested on the S7 Edge):** PC receive, decode, preview.
   - `windows/core` (tested on Linux, 42 cases): `PlainFrameReader/Writer` (debug plaintext framing), `ClockSync` (phone clock offset from ping/pong, median of 20, ignores slow replies), `RateMeter`/`WindowStat` for the overlay, `AuQueue` (bounded; when the decoder falls behind it drops everything, waits for a keyframe and asks the phone for one), CPU `nv12_to_bgra` (software fallback), `parse_caps`.
   - `windows/platform` (Windows only, compiled by CI): Winsock `TcpSocket`; `PhoneLink` (own thread: connect/retry, keyframe request, 1 s ping, parses frames, all socket I/O on one thread); `H264Decoder` (Media Foundation `CLSID_CMSH264DecoderMFT`, low latency, D3D11-aware so it decodes on the GPU, software fallback uploads BGRA); `PreviewRenderer` (flip-model swap chain, `ID3D11VideoProcessor` scales and converts into the back buffer with letterboxing, Direct2D/DirectWrite stats overlay).
   - `windows/app`: tray item "Debug: show phone preview..." opens an IP dialog (last IP remembered in `HKCU\Software\PhoneCam`); `PhoneCam.exe --phone IP` skips the dialog. One worker thread owns the window, the D3D device, the decoder and the renderer.
@@ -34,10 +34,20 @@
   - `windows/tools/fake-phone/fake_phone.py`: a fake phone for developing without the real one (needs `ffmpeg`): 1280x720 test pattern with a burned-in millisecond clock plus a 1 kHz tone, over the plaintext protocol. Checked here against `debug_receiver.py` (30 fps, keyframes every 2 s, decodes in ffprobe, picture checked by eye).
   - Not run anywhere but CI's compiler: every Windows file compiled with MinGW syntax checks here and with MSVC in CI; no Windows machine was available to run the preview.
 
+- **M4 (in review):** PhoneCam virtual camera.
+  - `windows/filter`: fork of tshino/softcam (commit a483180, licence kept in `LICENSE-softcam`) plus Microsoft's DirectShow base classes unchanged. New CLSID and name "PhoneCam", shared objects `PhoneCam/...`. Standalone CMake project, built for x64 and x86 without vcpkg, static CRT.
+  - Changes from softcam: the camera exists without the tray app and then shows a built-in "PHONECAM / NO SOURCE" picture (also after 1 s without frames); preferred format comes from shared memory (default 1280x720 @30), a few standard sizes are offered and the filter scales with letterboxing if an app picks another one; a new frame is delivered as soon as it arrives and repeated if late; open security descriptor on the shared objects for sandboxed hosts; the filter releases the shared memory when the sender closes or dies; no sender DLL exports.
+  - `windows/core` (Linux-tested, 46 cases): `compose_dib` (flip, pad, letterbox) and `render_no_source` (5x7 bitmap font, no GDI).
+  - App: `PhoneSession` replaces the preview-only session. It decodes, converts on the GPU (video processor scales to the camera size, readback, BGRA to BGR24) and writes to the shared memory at most at the camera fps, repeats the last picture if the phone is late, stops after 1 s without one, and skips the work when no app has the camera open. Closing the preview window only hides it; tray menu: Connect to phone / Show phone preview / Disconnect phone / Quit. `--out 1920x1080` changes the camera size.
+  - `register.cmd` / `unregister.cmd` (ask for administrator rights, register x64 and x86). `PhoneCamTestSender.exe` feeds a test pattern without a phone.
+  - **CI now tests the camera for real** on `windows-latest`: it registers the x64 filter, checks DirectShow lists "PhoneCam", captures with ffmpeg through DirectShow with no sender (no-source picture), with the test sender (colour bars, right way up) and at 640x480 (scaled). The pictures are in the `virtual-camera-e2e` artifact.
+  - Not tested anywhere: the phone to camera path in the app (GPU converter and output), and any real application (Zoom, Meet in Chrome, Discord, OBS), x86 loading.
+
 ## Next
-- Owner runs the M3 checks (PR description). Then M4 (virtual camera, softcam fork).
+- Owner runs the M4 checks (PR description). Then M5 (pairing, discovery, encryption).
 
 ## Open questions
+- M3 on the S7 Edge: at 1440x1080 the preview showed 17 fps while 30 fps arrived (delay avg 39 ms, max 111 ms). Only the newest decoded picture of a batch is shown, so this may be batching; unmeasured: decode and render time. Worth adding timings to the overlay if it shows up in the camera path too.
 - Windows CI pins no vcpkg baseline yet; add one if vcpkg updates break the build.
 - 60 fps and 2160p: the owner's diagnostics show the S7 Edge camera exposes no AE range above 30 and no 3840x2160 size, so it is correct that they are not offered; closed.
 - Not testable here and a likely source of device surprises: the S7 Edge encoder might reject an explicit Baseline profile (code retries without it), and 1080p60 / 4K30 are offered only if Camera2 and the encoder both report them.
