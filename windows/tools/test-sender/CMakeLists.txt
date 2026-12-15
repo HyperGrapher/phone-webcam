@@ -1,0 +1,2 @@
+add_executable(PhoneCamTestSender test_sender.cpp)
+target_link_libraries(PhoneCamTestSender PRIVATE phonecam_sender)

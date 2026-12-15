@@ -13,18 +13,71 @@ jobs:
       - name: Configure (x64, vcpkg manifest mode)
         run: cmake --preset win-x64
         working-directory: windows
-      - name: Build
+      - name: Build app and tools
         run: cmake --build --preset win-x64-release
         working-directory: windows
       - name: Test core
         run: ctest --preset win-x64-release
         working-directory: windows
+      - name: Build camera filter (x64)
+        run: |
+          cmake -S windows/filter -B windows/build/filter-x64 -A x64
+          cmake --build windows/build/filter-x64 --config Release
+      - name: Build camera filter (x86)
+        run: |
+          cmake -S windows/filter -B windows/build/filter-x86 -A Win32
+          cmake --build windows/build/filter-x86 --config Release
+      - name: Virtual camera end-to-end test (register, capture with and without a source)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force e2e | Out-Null
+          choco install ffmpeg -y --no-progress | Out-Null
+          $dll = (Resolve-Path windows\build\filter-x64\Release\PhoneCamFilter.dll).Path
+          regsvr32 /s $dll
+          if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed: $LASTEXITCODE" }
+          ffmpeg -hide_banner -list_devices true -f dshow -i dummy 2>&1 | Tee-Object e2e\devices.txt
+          if (-not (Select-String -Path e2e\devices.txt -Pattern 'PhoneCam' -Quiet)) { throw "PhoneCam not listed by DirectShow" }
+
+          # 1. No sender running: the filter must show its built-in "no source" picture.
+          ffmpeg -hide_banner -y -f dshow -i video="PhoneCam" -frames:v 20 -update 1 e2e\nosource.png 2>&1 | Tee-Object e2e\nosource.log
+          if (-not (Test-Path e2e\nosource.png)) { throw "no capture without a source" }
+
+          # 2. With the test sender running: live frames.
+          $sender = (Resolve-Path windows\build\win-x64\tools\test-sender\Release\PhoneCamTestSender.exe).Path
+          $p = Start-Process $sender -ArgumentList "--seconds","40" -PassThru -RedirectStandardOutput e2e\sender.log
+          Start-Sleep 3
+          ffmpeg -hide_banner -y -f dshow -i video="PhoneCam" -frames:v 60 -update 1 e2e\live.png 2>&1 | Tee-Object e2e\live.log
+          # 3. A different size than the sender's: the filter must scale.
+          ffmpeg -hide_banner -y -f dshow -video_size 640x480 -i video="PhoneCam" -frames:v 30 -update 1 e2e\live640.png 2>&1 | Tee-Object e2e\live640.log
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+
+          Get-ChildItem e2e | Format-Table Name, Length
+          function Sat($f) {
+            $o = ffmpeg -hide_banner -i $f -vf "signalstats,metadata=print:key=lavfi.signalstats.SATAVG" -f null - 2>&1 | Out-String
+            if ($o -match 'SATAVG=([0-9.]+)') { return [double]$Matches[1] } else { throw "no SATAVG for $f" }
+          }
+          $ns = Sat e2e\nosource.png
+          $lv = Sat e2e\live.png
+          "saturation: no source $ns, live $lv"
+          if ($ns -gt 40) { throw "no-source picture is unexpectedly colourful" }
+          if ($lv -lt 80) { throw "live picture does not show the test pattern" }
+          if (-not (Test-Path e2e\live640.png)) { throw "no capture at 640x480" }
+          regsvr32 /u /s $dll
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: virtual-camera-e2e
+          path: e2e
       - name: Package zip
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist/PhoneCam | Out-Null
+          New-Item -ItemType Directory -Force dist/PhoneCam/filter/x64, dist/PhoneCam/filter/x86 | Out-Null
           Copy-Item windows/build/win-x64/app/Release/PhoneCam.exe dist/PhoneCam/
-          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist/PhoneCam/
+          Copy-Item windows/build/win-x64/tools/test-sender/Release/PhoneCamTestSender.exe dist/PhoneCam/
+          Copy-Item windows/build/filter-x64/Release/PhoneCamFilter.dll dist/PhoneCam/filter/x64/
+          Copy-Item windows/build/filter-x86/Release/PhoneCamFilter.dll dist/PhoneCam/filter/x86/
+          Copy-Item windows/filter/register.cmd, windows/filter/unregister.cmd dist/PhoneCam/
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, windows/filter/LICENSE-softcam dist/PhoneCam/
           Copy-Item windows/tools/fake-phone/fake_phone.py dist/PhoneCam/
           Compress-Archive -Path dist/PhoneCam -DestinationPath PhoneCam-windows-x64.zip
       - uses: actions/upload-artifact@v4

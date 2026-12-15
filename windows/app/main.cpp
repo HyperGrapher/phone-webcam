@@ -7,7 +7,7 @@
 #include <string>
 
 #include "phonecam/core/version.h"
-#include "preview_session.h"
+#include "phone_session.h"
 #include "resource.h"
 
 namespace {
@@ -15,12 +15,14 @@ namespace {
 constexpr UINT kTrayMsg = WM_APP + 1;
 constexpr UINT kCmdQuit = 1001;
 constexpr UINT kCmdPreview = 1002;
+constexpr UINT kCmdDisconnect = 1003;
 constexpr unsigned short kPhonePort = 47110;
 constexpr wchar_t kClass[] = L"PhoneCamTrayWindow";
 constexpr wchar_t kMutex[] = L"Local\\PhoneCam.SingleInstance";
 
 NOTIFYICONDATAW g_nid{};
-phonecam::PreviewSession g_preview;
+phonecam::PhoneSession g_session;
+phonecam::SessionOptions g_options;
 
 std::wstring LoadLastHost() {
   wchar_t buf[128] = L"";
@@ -55,7 +57,7 @@ INT_PTR CALLBACK ConnectProc(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
         while (!host.empty() && host.front() == L' ') host.erase(host.begin());
         if (host.empty()) return TRUE;
         SaveLastHost(host);
-        g_preview.start(Narrow(host), kPhonePort);
+        g_session.start(Narrow(host), kPhonePort, g_options);
         EndDialog(dlg, IDOK);
         return TRUE;
       }
@@ -69,8 +71,8 @@ INT_PTR CALLBACK ConnectProc(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
 }
 
 void AskAndConnect(HWND owner) {
-  if (g_preview.running()) {
-    g_preview.start("", 0);  // already running: just bring the window forward
+  if (g_session.running()) {
+    g_session.show_preview();
     return;
   }
   DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_CONNECT), owner, ConnectProc, 0);
@@ -89,8 +91,10 @@ void AddTrayIcon(HWND hwnd) {
 
 void ShowMenu(HWND hwnd) {
   HMENU menu = CreatePopupMenu();
-  AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"PhoneCam (no source yet)");
-  AppendMenuW(menu, MF_STRING, kCmdPreview, L"Debug: show phone preview...");
+  AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"PhoneCam");
+  AppendMenuW(menu, MF_STRING, kCmdPreview,
+              g_session.running() ? L"Show phone preview" : L"Connect to phone...");
+  if (g_session.running()) AppendMenuW(menu, MF_STRING, kCmdDisconnect, L"Disconnect phone");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit");
   POINT pt;
@@ -111,9 +115,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
       if (LOWORD(wp) == kCmdQuit) DestroyWindow(hwnd);
       if (LOWORD(wp) == kCmdPreview) AskAndConnect(hwnd);
+      if (LOWORD(wp) == kCmdDisconnect) g_session.stop();
       return 0;
     case WM_DESTROY:
-      g_preview.stop();
+      g_session.stop();
       Shell_NotifyIconW(NIM_DELETE, &g_nid);
       PostQuitMessage(0);
       return 0;
@@ -141,7 +146,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   int argc = 0;
   if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
     for (int i = 1; i + 1 < argc; ++i) {
-      if (std::wstring(argv[i]) == L"--phone") g_preview.start(Narrow(argv[i + 1]), kPhonePort);
+      if (std::wstring(argv[i]) == L"--out") {  // e.g. --out 1920x1080 (multiples of 4)
+        int w = 0, h = 0;
+        if (swscanf_s(argv[i + 1], L"%dx%d", &w, &h) == 2 && w >= 160 && h >= 120 && w <= 4096 &&
+            h <= 4096 && w % 4 == 0 && h % 4 == 0) {
+          g_options.out_width = w;
+          g_options.out_height = h;
+        }
+      }
+      if (std::wstring(argv[i]) == L"--phone") {
+        g_session.start(Narrow(argv[i + 1]), kPhonePort, g_options);
+      }
     }
     LocalFree(argv);
   }

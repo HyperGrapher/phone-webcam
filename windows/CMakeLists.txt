@@ -20,6 +20,7 @@ add_subdirectory(core)
 if(WIN32)
   add_subdirectory(platform)
   add_subdirectory(app)
+  add_subdirectory(tools/test-sender)
 endif()
 
 # Tests come last: on Windows they exercise the real BCrypt backend from platform/.
