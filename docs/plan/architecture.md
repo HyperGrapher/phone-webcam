@@ -4,10 +4,10 @@
 
 ```
 /
-├─ mobile/                      Expo app (TypeScript)
-│  ├─ app/                      screens (expo-router): Home, Pair, Stream, Settings
-│  ├─ modules/phonecam-engine/  local Expo module (Kotlin): capture, encode, network, crypto, service
-│  └─ app.config.ts             minSdkVersion 26, permissions, foreground service
+├─ android/                     plain Android project (Gradle Kotlin DSL, version catalog)
+│  ├─ app/                      Compose UI: Home, Pair (QR scan), Stream, Settings; dark theme
+│  ├─ engine/                   Android library module: capture, encode, audio, network, crypto, service
+│  └─ settings.gradle.kts       minSdk 26, targetSdk/compileSdk current stable
 ├─ windows/
 │  ├─ CMakeLists.txt, CMakePresets.json, vcpkg.json
 │  ├─ core/        portable C++20: protocol, crypto interface, jitter buffer, mixer, A/V sync, settings (builds and tests on Linux)
@@ -76,17 +76,20 @@ Text: `phonecam://pair?v=1&pc=<base64url pc_id>&k=<base64url key>&n=<url-encoded
 
 `protocol/` holds the spec and test vectors (handshake transcript, a sample encrypted frame) used by both the Kotlin and C++ tests.
 
-## 4. Android module (`phonecam-engine`)
+## 4. Android app (`android/app` + `android/engine`)
 
 - **StreamService** (foreground, `foregroundServiceType="camera|microphone"`): owns capture, encoder, audio and the TCP server. Started only while the activity is visible.
-- **CameraController** (Camera2): opens the chosen camera, one repeating request with two targets: encoder input Surface and an optional small preview Surface (Expo view). Applies controls from JS or the PC.
+- **CameraController** (Camera2): opens the chosen camera, one repeating request with two targets: encoder input Surface and an optional small preview Surface (a `SurfaceView` hosted in Compose with `AndroidView`). Applies controls from the UI or the PC.
 - **VideoEncoder** (MediaCodec async mode): `video/avc`, `COLOR_FormatSurface`, profile Baseline (or Constrained Baseline), `KEY_I_FRAME_INTERVAL = 2`, bitrate mode CBR when supported else VBR, `setParameters(PARAMETER_KEY_VIDEO_BITRATE)` for adaptation, `PARAMETER_KEY_REQUEST_SYNC_FRAME` for keyframes.
 - **AudioCapture**: AudioRecord VOICE_COMMUNICATION 48 kHz mono, NoiseSuppressor and AcousticEchoCanceler if available.
 - **Transport**: ServerSocket on a worker thread, `TCP_NODELAY`, bounded send queue (video drops non-key frames first when queue > 150 ms; audio never dropped unless queue > 500 ms).
 - **Crypto**: `javax.crypto` AES/GCM/NoPadding, HMAC-SHA256, HKDF implemented over HMAC (small, tested against vectors).
 - **CapsProbe**: lists cameras, `StreamConfigurationMap` output sizes for `MediaCodec`/`SurfaceTexture`, AE target fps ranges, hardware level, and `MediaCodecInfo.VideoCapabilities` limits; only combinations both support are offered.
-- JS API: `start(config)`, `stop()`, `setControl(name, value)`, `getCaps()`, events `state`, `stats`, `paired`.
-- JS side: expo-router screens, expo-camera only for the QR scanner, expo-secure-store for the pairing key (or Keystore directly in Kotlin), Zustand for state.
+- Engine API (Kotlin): `start(config)`, `stop()`, `setControl(name, value)`, `caps()`, and `StateFlow`s for `state`, `stats`, `paired`. The UI binds to the service and collects these flows.
+- UI: Jetpack Compose with Material 3, dark colour scheme matching the Windows app palette, Navigation Compose for Home, Pair, Stream and Settings, one `ViewModel` per screen.
+- QR scanner: zxing-android-embedded (Apache-2.0) or CameraX + ZXing core; no Google Play services dependency.
+- Pairing key storage: an AES key in Android Keystore wraps the pairing key; the wrapped key and settings live in DataStore.
+- Dependencies stay small: AndroidX core, lifecycle, Compose BOM, Navigation Compose, DataStore, the QR library, kotlinx-serialization for control JSON, kotlinx-coroutines.
 
 ## 5. Windows components
 
@@ -124,6 +127,6 @@ Protocol framer/parser, handshake state machine (crypto behind an interface), ji
 ## 7. Build and CI
 
 - `windows.yml`: `windows-latest`, MSVC, vcpkg manifest mode, build x64 app + x64/x86 filter, run core tests, upload a zip artifact.
-- `android.yml`: `ubuntu-latest`, Node LTS, `npx expo prebuild`, Gradle `assembleRelease` with a debug keystore for sideloading, upload APK.
+- `android.yml`: `ubuntu-latest`, JDK 17, Gradle cache, `./gradlew test assembleRelease` in `android/`. Signs with the keystore from secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`); builds unsigned debug APKs on PRs from forks or when secrets are missing. Uploads the APK as a workflow artifact, and on a `v*` tag attaches it to a GitHub Release.
 - `core-tests.yml`: Linux build of `windows/core` with GCC/Clang and run tests; Kotlin unit tests for protocol and crypto against `protocol/` vectors.
 - Claude Code Web cannot run Windows or the phone. Every Windows or Android change must compile in CI; behaviour on real devices is checked by the owner using the manual checks in `milestones.md`.

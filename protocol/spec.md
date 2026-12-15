@@ -54,3 +54,15 @@ These pin down points the overview leaves open. The vectors in `protocol/vectors
 - **Sequence.** Starts at 0 per direction and increases by exactly 1 per frame. A receiver requires `seq == expected`; anything else (replay, gap, reorder) closes the connection. A sender never reuses a seq under one key.
 - **Receiver checks, in order:** length range, type in 1..=5, reserved == 0, seq == expected, GCM tag. Any failure is fatal for the connection.
 - **Flags.** bit0 keyframe, bit1 config (SPS/PPS). Other bits are ignored by receivers and sent as 0.
+
+## Debug plaintext mode (M2-M4 only, removed in M5)
+
+Until pairing exists, the phone app has a developer switch (default off) that makes it listen on TCP 47110 **without** the handshake or encryption. It is for testing only and does not exist in the final protocol. Framing is the §2 header with no encryption:
+
+```
+u32 length   = 12 + 8 + body
+u8 type, u8 flags, u16 reserved = 0, u64 seq     (seq starts at 0 per direction)
+i64 pts_us, body
+```
+
+The phone sends a `caps` control frame first (`{"t":"caps","version":1,"debugPlaintext":true,"camera","width","height","fps","bitrate","audio":{"rate":48000,"channels":1,"samples":480}|null}`), then video (Annex-B, keyframes carry SPS/PPS with flags 0x03) and audio (480 × s16le per frame). The PC may send `ping` (the phone answers `pong` with the same `pts_us`), `{"t":"keyframe"}` and `{"t":"bye"}`. `pts_us` is the phone's `elapsedRealtime` in microseconds for both video (taken when the encoder emits the access unit) and audio; M6 refines audio/video sync.

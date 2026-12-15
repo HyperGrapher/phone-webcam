@@ -4,7 +4,7 @@
 
 PhoneCam is a pair of apps:
 
-- **PhoneCam for Android** (React Native + Expo, with a local Kotlin module) captures the phone camera and microphone, encodes video with the hardware H.264 encoder, and streams video, audio and control messages over an encrypted TCP connection on the local Wi-Fi.
+- **PhoneCam for Android** (plain Kotlin app, Jetpack Compose UI) captures the phone camera and microphone, encodes video with the hardware H.264 encoder, and streams video, audio and control messages over an encrypted TCP connection on the local Wi-Fi.
 - **PhoneCam for Windows** (C++20 Win32 tray app) receives the stream, decodes it, and exposes:
   - a virtual camera named **PhoneCam** that Zoom, Teams, Google Meet (Chrome/Edge), Discord, OBS, WhatsApp desktop and similar apps can select;
   - a microphone named **PhoneMic Output** (VB-CABLE, renamed) carrying the phone mic, the PC's own sound, or both mixed.
