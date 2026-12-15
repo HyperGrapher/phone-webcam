@@ -5,6 +5,9 @@ import android.content.Intent
 import android.os.Build
 import android.view.Surface
 import com.phonecam.engine.caps.CapsProbe
+import com.phonecam.engine.pairing.Pairing
+import com.phonecam.engine.pairing.PairingQr
+import com.phonecam.engine.pairing.PairingStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +22,41 @@ object PhoneCamEngine {
 
     val state: StateFlow<EngineStatus> = _state.asStateFlow()
     val stats: StateFlow<StatsSnapshot?> = _stats.asStateFlow()
+
+    /** Who this phone is paired with. Never carries the key. */
+    data class PairingInfo(val pcName: String)
+
+    private val _pairing = MutableStateFlow<PairingInfo?>(null)
+    val pairingState: StateFlow<PairingInfo?> = _pairing.asStateFlow()
+
+    @Volatile private var store: PairingStore? = null
+
+    private fun store(context: Context): PairingStore =
+        store ?: synchronized(this) { store ?: PairingStore(context.applicationContext).also { store = it } }
+
+    /** Call once at app start so [pairingState] is filled in. */
+    fun initialize(context: Context) {
+        _pairing.value = store(context).load()?.let { PairingInfo(it.pcName) }
+    }
+
+    /**
+     * Pairs with the PC whose QR text this is. Returns false when the text is not a valid PhoneCam pairing
+     * code; a new code replaces the old pairing.
+     */
+    fun pair(context: Context, qrText: String): Boolean {
+        val qr = PairingQr.parse(qrText) ?: return false
+        store(context).save(qr)
+        _pairing.value = PairingInfo(qr.pcName)
+        return true
+    }
+
+    fun unpair(context: Context) {
+        stop(context)
+        store(context).clear()
+        _pairing.value = null
+    }
+
+    internal fun pairing(context: Context): Pairing? = store(context).load()
 
     /** Read the camera and encoder capabilities. Needs no permission. */
     fun caps(context: Context): Caps = CapsProbe.probe(context)

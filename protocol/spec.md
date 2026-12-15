@@ -55,14 +55,15 @@ These pin down points the overview leaves open. The vectors in `protocol/vectors
 - **Receiver checks, in order:** length range, type in 1..=5, reserved == 0, seq == expected, GCM tag. Any failure is fatal for the connection.
 - **Flags.** bit0 keyframe, bit1 config (SPS/PPS). Other bits are ignored by receivers and sent as 0.
 
-## Debug plaintext mode (M2-M4 only, removed in M5)
+## Pairing, discovery and session rules (fixed in M5)
 
-Until pairing exists, the phone app has a developer switch (default off) that makes it listen on TCP 47110 **without** the handshake or encryption. It is for testing only and does not exist in the final protocol. Framing is the §2 header with no encryption:
+There is no unencrypted mode any more (the M2-M4 debug plaintext mode is gone). Every connection starts with the §1 handshake.
 
-```
-u32 length   = 12 + 8 + body
-u8 type, u8 flags, u16 reserved = 0, u64 seq     (seq starts at 0 per direction)
-i64 pts_us, body
-```
-
-The phone sends a `caps` control frame first (`{"t":"caps","version":1,"debugPlaintext":true,"camera","width","height","fps","bitrate","audio":{"rate":48000,"channels":1,"samples":480}|null}`), then video (Annex-B, keyframes carry SPS/PPS with flags 0x03) and audio (480 × s16le per frame). The PC may send `ping` (the phone answers `pong` with the same `pts_us` and an 8-byte body: its clock in microseconds, i64 little-endian, taken when the ping is handled, so the PC can estimate the clock offset; the PC treats an empty body as "no clock"), `{"t":"keyframe"}` and `{"t":"bye"}`. `pts_us` is the phone's `elapsedRealtime` in microseconds for both video (taken when the encoder emits the access unit) and audio; M6 refines audio/video sync.
+- **Pairing QR text** (`protocol/vectors/pairing.json`): `phonecam://pair?v=1&pc=<b64url pc_id>&k=<b64url key>&n=<name>&h=<ips>`. Base64url without padding. `pc_id` is 16 bytes, `k` is 32 bytes. `n` is the PC name, UTF-8, percent-encoded (everything except `A-Z a-z 0-9 - . _ ~`). `h` is a comma-separated list of the PC's IPv4 addresses (informational). `n` and `h` may be empty. A parser rejects any other scheme/host, `v != 1`, missing or wrongly sized `pc` or `k`.
+- **Pair key:** 32 random bytes made by the PC for each pairing. The PC keeps it protected by the Windows user account (DPAPI); the phone keeps it wrapped by an Android Keystore key. Scanning a new QR replaces the old pairing on the phone; creating a new QR on the PC replaces it there.
+- **Phone checks the PC:** the phone answers a HELLO only if its `pc_id` equals the paired PC's. The PC checks the phone through the handshake MAC. The PC learns `phone_id` from the first successful handshake and keeps it.
+- **Discovery** (UDP port 47111): the PC broadcasts `"PCAM?" || pc_id[16]` (to 255.255.255.255 and to each adapter's subnet broadcast address). A phone that is paired with that `pc_id` and is ready (its stream service is running and listening) replies unicast to the sender: `"PCAM!" || phone_id[16] || u16 port (LE) || name (UTF-8, 0..64 bytes)`. Anything else is ignored; unpaired phones stay silent. A discovery reply proves nothing: only the handshake does.
+- **One PC at a time, newest wins.** A phone keeps one session. If a second connection completes the handshake while one is open (a half-dead socket after a Wi-Fi drop looks open), the new one replaces the old.
+- **Liveness.** The PC sends a ping every second; the phone closes a connection on which it has read nothing for 5 seconds. The PC closes if it has read nothing for 5 seconds.
+- **Reconnect.** After any failure the PC tries the last known address first (1 s connect timeout) and in between broadcasts a discovery query once a second. The phone just keeps listening.
+- **Session setup.** The phone sends its `caps` control frame first (`{"t":"caps","version":1,"camera","width","height","fps","bitrate","audio":{"rate":48000,"channels":1,"samples":480}|null}`), then video (Annex-B, keyframes carry SPS/PPS with flags 0x03) and audio (480 x s16le per frame). The PC may send `ping` (the phone answers `pong` with the same `pts_us` and an 8-byte body: its clock in microseconds, i64 little-endian, taken when the ping is handled; an empty body means "no clock"), `{"t":"keyframe"}` and `{"t":"bye"}`. `pts_us` is the phone's `elapsedRealtime` in microseconds for both video (taken when the encoder emits the access unit) and audio; M6 refines audio/video sync.

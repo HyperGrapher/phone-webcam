@@ -10,7 +10,9 @@ import hashlib
 import hmac
 import json
 import os
+import base64
 import struct
+import urllib.parse
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -154,7 +156,47 @@ def frames(keys):
     })
 
 
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def pairing():
+    """Pairing QR text and UDP discovery packets (architecture 3.3 and 3.4)."""
+    pc_id = seq_bytes(0x10, 16)
+    key = seq_bytes(0x40, 32)
+    cases = []
+    for name, ips in (("Office PC", ["192.168.1.20"]),
+                      ("B\u00fcro-PC & Co / 1", ["192.168.1.20", "10.0.0.5"]),
+                      ("", [])):
+        uri = "phonecam://pair?v=1&pc=%s&k=%s&n=%s&h=%s" % (
+            b64u(pc_id), b64u(key), urllib.parse.quote(name, safe="-._~"), ",".join(ips))
+        cases.append({"name": name, "ips": ips, "uri": uri})
+    phone_id = seq_bytes(0x80, 16)
+    phone_name = "Galaxy S7 edge \u00e9"
+    nb = phone_name.encode()
+    write("pairing.json", {
+        "pc_id": h(pc_id), "key": h(key), "uris": cases,
+        "bad_uris": [
+            "http://pair?v=1&pc=%s&k=%s" % (b64u(pc_id), b64u(key)),
+            "phonecam://pair?v=2&pc=%s&k=%s" % (b64u(pc_id), b64u(key)),
+            "phonecam://pair?v=1&pc=%s&k=%s" % (b64u(pc_id[:15]), b64u(key)),
+            "phonecam://pair?v=1&pc=%s&k=%s" % (b64u(pc_id), b64u(key[:31])),
+            "phonecam://pair?v=1&pc=%s" % b64u(pc_id),
+            "phonecam://pair?v=1&pc=***&k=%s" % b64u(key),
+            "",
+        ],
+        "discovery": {
+            "query": h(b"PCAM?" + pc_id),
+            "phone_id": h(phone_id), "phone_port": 47110, "phone_name": phone_name,
+            "reply": h(b"PCAM!" + phone_id + struct.pack("<H", 47110) + nb),
+            "bad_replies": [h(b"PCAM!" + phone_id[:10]), h(b"XXXX!" + phone_id + b"\x00\x00"),
+                            h(b"PCAM!" + phone_id + b"\x00\x00" + bytes(65))],
+        },
+    })
+
+
 if __name__ == "__main__":
     primitives()
     frames(handshake())
+    pairing()
     print("vectors written to", os.path.normpath(OUT))

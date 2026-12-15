@@ -41,7 +41,7 @@ class StreamService : Service() {
         enterForeground(config?.mic == true)
         if (config == null || engine != null) return
         acquireWakeLock()
-        val e = StreamEngine(applicationContext) { status ->
+        val e = StreamEngine(applicationContext, PhoneCamEngine.pairing(applicationContext)) { status ->
             PhoneCamEngine.publish(status)
             if (status.state == EngineState.ERROR || status.state == EngineState.IDLE) shutdown()
         }
