@@ -1,4 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
+# Static CRT everywhere (matches the x64-windows-static vcpkg triplet) so the zip needs no redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(PhoneCam VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -14,7 +16,13 @@ endif()
 # core is portable and builds on Linux, macOS and Windows.
 add_subdirectory(core)
 
-# Everything else is Windows-only.
+# Windows-only platform layer and app.
 if(WIN32)
+  add_subdirectory(platform)
   add_subdirectory(app)
+endif()
+
+# Tests come last: on Windows they exercise the real BCrypt backend from platform/.
+if(PHONECAM_BUILD_TESTS)
+  add_subdirectory(core/tests)
 endif()

@@ -1,0 +1,7 @@
+add_library(phonecam_crypto_bcrypt STATIC bcrypt_crypto.cpp)
+target_include_directories(phonecam_crypto_bcrypt PUBLIC .)
+target_link_libraries(phonecam_crypto_bcrypt PUBLIC phonecam_core PRIVATE bcrypt)
+target_compile_definitions(phonecam_crypto_bcrypt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+  target_compile_options(phonecam_crypto_bcrypt PRIVATE /W4 /permissive- /utf-8)
+endif()

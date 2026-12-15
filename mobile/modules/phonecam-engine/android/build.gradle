@@ -15,4 +15,16 @@ android {
   lintOptions {
     abortOnError false
   }
+  testOptions {
+    unitTests.all {
+      // Shared protocol vectors live at <repo>/protocol/vectors (see protocol/spec.md).
+      systemProperty 'phonecam.vectors', file('../../../../protocol/vectors').absolutePath
+    }
+  }
+}
+
+dependencies {
+  testImplementation 'junit:junit:4.13.2'
+  // Real org.json: Android's copy is a stub in host-side unit tests.
+  testImplementation 'org.json:json:20240303'
 }
