@@ -24,5 +24,5 @@ add_library(PhoneCamFilter SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/../core/src/image_compose.cpp)
 target_include_directories(PhoneCamFilter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../core/include)
 target_link_libraries(PhoneCamFilter PRIVATE pc_strmbase winmm kernel32 user32 gdi32 advapi32
-                      ole32 oleaut32 uuid)
+                      ole32 oleaut32 uuid strmiids)
 set_target_properties(PhoneCamFilter PROPERTIES PREFIX "")
