@@ -24,6 +24,9 @@ jobs:
       - run: npm run typecheck
       - name: Prebuild native project
         run: npx expo prebuild --platform android --no-install
+      - name: Kotlin protocol tests (shared vectors in protocol/vectors)
+        run: ./gradlew :phonecam-engine:testDebugUnitTest --no-daemon
+        working-directory: mobile/android
       - name: Assemble release APK (Expo's default debug keystore, sideload only)
         run: ./gradlew assembleRelease --no-daemon
         working-directory: mobile/android
