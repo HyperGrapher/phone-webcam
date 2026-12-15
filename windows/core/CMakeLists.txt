@@ -1,4 +1,8 @@
-add_library(phonecam_core STATIC src/version.cpp src/crypto.cpp src/frame.cpp src/handshake.cpp)
+find_package(nlohmann_json CONFIG REQUIRED)
+add_library(phonecam_core STATIC
+  src/version.cpp src/crypto.cpp src/frame.cpp src/handshake.cpp
+  src/plain_frame.cpp src/clock_sync.cpp src/stats.cpp src/au_queue.cpp src/nv12.cpp src/caps.cpp)
+target_link_libraries(phonecam_core PRIVATE nlohmann_json::nlohmann_json)
 target_include_directories(phonecam_core PUBLIC include)
 target_compile_features(phonecam_core PUBLIC cxx_std_20)
 if(MSVC)
