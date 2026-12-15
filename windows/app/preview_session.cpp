@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT
+#include "preview_session.h"
+
+#include <d3d11.h>
+#include <dwmapi.h>
+#include <mfapi.h>
+#include <objbase.h>
+
+#include <iomanip>
+#include <sstream>
+
+#include "../platform/common/clock.h"
+#include "../platform/decode/h264_decoder.h"
+#include "../platform/link/phone_link.h"
+#include "../platform/render/preview_renderer.h"
+#include "phonecam/core/stats.h"
+
+namespace phonecam {
+namespace {
+
+constexpr wchar_t kPreviewClass[] = L"PhoneCamPreviewWindow";
+
+LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_SIZE: {
+      auto* r = reinterpret_cast<PreviewRenderer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+      if (r && wp != SIZE_MINIMIZED) r->resize(LOWORD(lp), HIWORD(lp));
+      return 0;
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_CLOSE:
+      DestroyWindow(hwnd);
+      return 0;
+    case WM_DESTROY:
+      PostQuitMessage(0);
+      return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool create_device(ComPtr<ID3D11Device>& dev) {
+  const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                      D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+  const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 4,
+                                 D3D11_SDK_VERSION, dev.Put(), nullptr, nullptr);
+  if (hr == E_INVALIDARG) {  // Windows 10 before the 11.1 runtime update
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels + 1, 3,
+                           D3D11_SDK_VERSION, dev.Put(), nullptr, nullptr);
+  }
+  return SUCCEEDED(hr);
+}
+
+std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+struct Overlay {
+  std::wstring text(const std::wstring& host, const LinkSnapshot& link, bool hardware,
+                    const wchar_t* decoder_error, double shown_fps, double recv_screen_avg_ms,
+                    double recv_screen_max_ms, double enc_screen_avg_ms, double enc_screen_max_ms,
+                    bool have_frame) const {
+    std::wostringstream o;
+    o << std::fixed << std::setprecision(1);
+    o << L"PhoneCam debug preview   " << (hardware ? L"[hardware decode]" : L"[software decode]")
+      << L"\n";
+    o << L"phone " << host << L"   ";
+    if (link.state == LinkState::Connected) {
+      o << L"connected";
+    } else {
+      o << L"waiting for the phone (start streaming in the app, debug unencrypted on)...";
+    }
+    o << L"\n";
+    if (link.caps) {
+      o << L"requested " << link.caps->width << L"x" << link.caps->height << L" @" << link.caps->fps
+        << L" fps, " << link.caps->bitrate / 1e6 << L" Mbit/s\n";
+    }
+    if (link.state == LinkState::Connected) {
+      o << L"received  " << link.video_fps << L" fps, " << link.video_mbps << L" Mbit/s, audio "
+        << link.audio_per_s << L"/s\n";
+      o << L"shown     " << shown_fps << L" fps, dropped " << link.dropped_au << L" access units\n";
+      if (have_frame) {
+        o << L"delay     receive -> screen " << recv_screen_avg_ms << L" ms avg, "
+          << recv_screen_max_ms << L" max\n";
+        if (link.clock_ready) {
+          o << L"          encoder -> screen " << enc_screen_avg_ms << L" ms avg, "
+            << enc_screen_max_ms << L" max (network RTT " << link.rtt_us / 1000.0 << L" ms)\n";
+        } else {
+          o << L"          encoder -> screen: measuring clock offset...\n";
+        }
+      }
+    }
+    if (decoder_error && *decoder_error) o << L"decoder: " << decoder_error << L"\n";
+    return o.str();
+  }
+};
+
+}  // namespace
+
+void PreviewSession::start(const std::string& host, unsigned short port) {
+  if (running_) {
+    if (HWND h = hwnd_.load()) {
+      ShowWindow(h, SW_RESTORE);
+      SetForegroundWindow(h);
+    }
+    return;
+  }
+  if (thread_.joinable()) thread_.join();
+  running_ = true;
+  thread_ = std::thread([this, host, port] { run(host, port); });
+}
+
+void PreviewSession::stop() {
+  if (HWND h = hwnd_.load()) PostMessageW(h, WM_CLOSE, 0, 0);
+  if (thread_.joinable()) thread_.join();
+}
+
+void PreviewSession::run(std::string host, unsigned short port) {
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool mf_ok = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+
+  {
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = PreviewProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kPreviewClass;
+    RegisterClassW(&wc);
+    const std::wstring title = L"PhoneCam preview - " + widen(host);
+    HWND hwnd = CreateWindowExW(0, kPreviewClass, title.c_str(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, nullptr, nullptr, inst,
+                                nullptr);
+    if (hwnd) {
+      // Dark title bar (attribute 20, 19 on older Windows 10 builds).
+      BOOL dark = TRUE;
+      if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark)))) {
+        DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+      }
+    }
+    hwnd_ = hwnd;
+
+    ComPtr<ID3D11Device> device;
+    PreviewRenderer renderer;
+    H264Decoder decoder;
+    PhoneLink link;
+    bool ready = hwnd && mf_ok && create_device(device) && renderer.init(hwnd, device.Get());
+    const wchar_t* fatal = nullptr;
+    if (!ready) {
+      fatal = L"Could not start Direct3D 11 / Media Foundation.";
+    } else if (!decoder.init(device.Get())) {
+      fatal = decoder.error_text();
+      ready = false;
+    }
+    if (hwnd) SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&renderer));
+
+    if (ready) link.start(host, port);
+
+    DecodedFrame last;
+    bool have_frame = false;
+    RateMeter shown;
+    WindowStat recv_screen, enc_screen;
+    std::int64_t last_draw = 0;
+    const std::wstring whost = widen(host + ":" + std::to_string(port));
+
+    MSG msg;
+    bool quit = hwnd == nullptr;
+    while (!quit) {
+      HANDLE ev = ready ? link.video_event() : nullptr;
+      const DWORD r = MsgWaitForMultipleObjects(ev ? 1 : 0, ev ? &ev : nullptr, FALSE, 100,
+                                                QS_ALLINPUT);
+      while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) quit = true;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      }
+      if (quit) break;
+
+      bool new_frame = false;
+      if (ready && r == WAIT_OBJECT_0) {
+        AccessUnit au;
+        while (link.pop_video(au)) {
+          bool accepted = decoder.decode(au.data.data(), au.data.size(), au.pts_us);
+          DecodedFrame f;
+          auto drain = [&] {
+            for (;;) {
+              const auto res = decoder.get_output(f);
+              if (res == H264Decoder::Result::Frame) {
+                last = f;
+                have_frame = true;
+                new_frame = true;
+                const std::int64_t now = steady_us();
+                recv_screen.add(now, now - au.recv_us);
+                if (link.snapshot().clock_ready) {
+                  enc_screen.add(now, now - link.to_pc_us(au.pts_us));
+                }
+              } else if (res == H264Decoder::Result::Error) {
+                decoder.flush();
+                link.need_keyframe();
+                return;
+              } else {
+                return;
+              }
+            }
+          };
+          drain();
+          if (!accepted) {  // decoder was full: it has drained now, retry once
+            if (!decoder.decode(au.data.data(), au.data.size(), au.pts_us)) {
+              decoder.flush();
+              link.need_keyframe();
+            }
+            drain();
+          }
+        }
+      }
+
+      const std::int64_t now = steady_us();
+      if (new_frame || now - last_draw > 200'000) {
+        last_draw = now;
+        const LinkSnapshot snap = ready ? link.snapshot() : LinkSnapshot{};
+        std::wstring text;
+        if (fatal) {
+          text = std::wstring(L"PhoneCam debug preview\n") + fatal;
+        } else {
+          Overlay ov;
+          text = ov.text(whost, snap, decoder.hardware(), decoder.error_text(), shown.per_second(now),
+                         recv_screen.average(now) / 1000.0, recv_screen.maximum(now) / 1000.0,
+                         enc_screen.average(now) / 1000.0, enc_screen.maximum(now) / 1000.0,
+                         have_frame);
+        }
+        if (!renderer.present(have_frame && snap.state == LinkState::Connected ? &last : nullptr,
+                              text)) {
+          break;  // device lost: close the window; the user can reopen it
+        }
+        if (new_frame) shown.add(steady_us());
+      }
+    }
+
+    link.stop();
+    last = DecodedFrame{};
+    decoder.shutdown();
+    if (hwnd) {
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+      if (IsWindow(hwnd)) DestroyWindow(hwnd);
+    }
+    hwnd_ = nullptr;
+  }
+  if (mf_ok) MFShutdown();
+  CoUninitialize();
+  running_ = false;
+}
+
+}  // namespace phonecam

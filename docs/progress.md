@@ -10,7 +10,7 @@
   - Fuzz-style tests (random chunking, truncation, bit flips, garbage) in both suites.
   - Local results: C++ 28 test cases pass on Linux; Kotlin 24 tests pass on a host JVM against the same vectors.
 
-- **M2 (in review):** phone capture and encode, in `phonecam-engine` (Kotlin) plus the Stream screen.
+- **M2 (merged):** phone capture and encode, in `phonecam-engine` (Kotlin) plus the Stream screen.
   - `CapsProbe` + pure `CapsLogic`: camera sizes x AE fps ranges x min frame duration x `VideoCapabilities` (hardware AVC encoder preferred); only combinations both sides report are offered.
   - `CameraController` (Camera2, TEMPLATE_RECORD, encoder + preview targets), `VideoEncoder` (H.264 Baseline, Surface input, CBR else VBR, 2 s keyframes, SPS/PPS prepended to keyframes), `AudioCapture` (VOICE_COMMUNICATION 48 kHz mono, 10 ms blocks, NS/AEC optional).
   - `StreamServer` on TCP 47110 with the bounded `OutQueue` (video non-key dropped past 150 ms then wait for a keyframe, audio dropped only past 500 ms). **Debug plaintext framing only**, behind a default-off developer switch, until M5; documented in `protocol/spec.md`.
@@ -18,19 +18,28 @@
   - `protocol/tools/debug_receiver.py`: PC-side check tool that connects, prints fps/Mbps and can dump `video.h264` / `audio.wav`.
   - 40 Android unit tests pass locally with the real Gradle task (I installed an Android SDK in my sandbox, so this milestone compiled locally too).
 
-- **Switch to plain Kotlin + Compose (in review, on `dev`):** `mobile/` (React Native + Expo) is gone; the app is now `android/` (Gradle Kotlin DSL, version catalog, AGP 9.5.3, Kotlin 2.4.21, Compose BOM 2026.12.00, Gradle 9.9.4).
+- **Switch to plain Kotlin + Compose (merged):** `mobile/` (React Native + Expo) is gone; the app is now `android/` (Gradle Kotlin DSL, version catalog, AGP 9.5.3, Kotlin 2.4.21, Compose BOM 2026.12.00, Gradle 9.9.4).
   - `android/engine` (library): the Kotlin files moved with `git mv`; the Expo module and view were replaced by `PhoneCamEngine` (`caps()`, `start()`, `stop()`, `setControl()`, `StateFlow`s for state and stats, preview-surface hook) and a real foreground `StreamService` (notification with Stop, `camera|microphone` type with an API 29 check, partial wake lock). The capture session is rebuilt when the preview surface appears or disappears.
   - `android/app`: Compose + Material 3 dark theme, Navigation Compose, one ViewModel per screen: Home, Stream (preview in a `SurfaceView`, camera/quality pickers, mic switch, debug switch, permission explanations, stats), Settings (camera and encoder diagnostics with a Copy button).
   - CI `android.yml`: JDK 17, Gradle cache, `./gradlew test lint`, then `assembleRelease` signed from the four secrets or `assembleDebug` without them; APK artifact on every run; GitHub Release on `v*` tags.
   - Release APK is 1.2 MB unsigned (the Expo one was about 36 MB). 41 JVM tests pass; `lintRelease` and `assembleRelease` pass locally.
   - Left for later milestones: QR Pair screen, Keystore + DataStore key storage (M5, no PC pairing UI exists yet); screen-dim, battery exemption request, camera controls (M9).
 
+- **M3 (in review):** PC receive, decode, preview.
+  - `windows/core` (tested on Linux, 42 cases): `PlainFrameReader/Writer` (debug plaintext framing), `ClockSync` (phone clock offset from ping/pong, median of 20, ignores slow replies), `RateMeter`/`WindowStat` for the overlay, `AuQueue` (bounded; when the decoder falls behind it drops everything, waits for a keyframe and asks the phone for one), CPU `nv12_to_bgra` (software fallback), `parse_caps`.
+  - `windows/platform` (Windows only, compiled by CI): Winsock `TcpSocket`; `PhoneLink` (own thread: connect/retry, keyframe request, 1 s ping, parses frames, all socket I/O on one thread); `H264Decoder` (Media Foundation `CLSID_CMSH264DecoderMFT`, low latency, D3D11-aware so it decodes on the GPU, software fallback uploads BGRA); `PreviewRenderer` (flip-model swap chain, `ID3D11VideoProcessor` scales and converts into the back buffer with letterboxing, Direct2D/DirectWrite stats overlay).
+  - `windows/app`: tray item "Debug: show phone preview..." opens an IP dialog (last IP remembered in `HKCU\Software\PhoneCam`); `PhoneCam.exe --phone IP` skips the dialog. One worker thread owns the window, the D3D device, the decoder and the renderer.
+  - Overlay: requested mode, received fps and Mbit/s, shown fps, dropped access units, **receive to screen** delay (PC only, reliable) and **encoder to screen** delay (needs the clock offset; excludes camera exposure and encode time).
+  - Phone: the `pong` body now carries the phone clock (spec updated) so the PC can estimate the offset.
+  - `windows/tools/fake-phone/fake_phone.py`: a fake phone for developing without the real one (needs `ffmpeg`): 1280x720 test pattern with a burned-in millisecond clock plus a 1 kHz tone, over the plaintext protocol. Checked here against `debug_receiver.py` (30 fps, keyframes every 2 s, decodes in ffprobe, picture checked by eye).
+  - Not run anywhere but CI's compiler: every Windows file compiled with MinGW syntax checks here and with MSVC in CI; no Windows machine was available to run the preview.
+
 ## Next
-- Owner installs the new APK and checks it; sends the diagnostics text (Settings, Copy) so we can see why 60 fps and 2160p are not offered.
-- M3: PC receive, decode, preview (`tools/fake-phone`, Winsock client, MF decode, D3D11 preview).
+- Owner runs the M3 checks (PR description). Then M4 (virtual camera, softcam fork).
 
 ## Open questions
 - Windows CI pins no vcpkg baseline yet; add one if vcpkg updates break the build.
+- 60 fps and 2160p: the owner's diagnostics show the S7 Edge camera exposes no AE range above 30 and no 3840x2160 size, so it is correct that they are not offered; closed.
 - Not testable here and a likely source of device surprises: the S7 Edge encoder might reject an explicit Baseline profile (code retries without it), and 1080p60 / 4K30 are offered only if Camera2 and the encoder both report them.
 - Battery exemption, dimming and adaptive bitrate are M9. The foreground service now exists, so streaming continues when you leave the Stream screen; use the notification's Stop.
 - `targetSdk` is 36 while `compileSdk` is 37.1 (a dependency requires it): I did not opt in to Android 17 runtime behaviour changes that cannot be tested here.

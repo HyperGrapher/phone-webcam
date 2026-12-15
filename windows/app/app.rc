@@ -1,2 +1,14 @@
 #include <windows.h>
+#include "resource.h"
 1 24 "app.manifest"
+
+IDD_CONNECT DIALOGEX 0, 0, 200, 66
+STYLE DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "PhoneCam - connect to phone (debug)"
+FONT 9, "Segoe UI"
+BEGIN
+  LTEXT "Phone IP address (shown on the app's Stream screen):", IDC_STATIC, 7, 7, 186, 8
+  EDITTEXT IDC_IP, 7, 20, 186, 14, ES_AUTOHSCROLL
+  DEFPUSHBUTTON "Connect", IDOK, 87, 45, 50, 14
+  PUSHBUTTON "Cancel", IDCANCEL, 143, 45, 50, 14
+END
