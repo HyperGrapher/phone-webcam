@@ -1,0 +1,23 @@
+name: core-tests
+on:
+  push:
+    branches: [dev, master]
+  pull_request:
+jobs:
+  linux-core:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cxx: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build doctest-dev
+      - name: Configure
+        run: cmake --preset linux-core -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+        working-directory: windows
+      - name: Build
+        run: cmake --build --preset linux-core
+        working-directory: windows
+      - name: Test
+        run: ctest --preset linux-core
+        working-directory: windows

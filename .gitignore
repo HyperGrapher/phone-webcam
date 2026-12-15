@@ -1,0 +1,8 @@
+build/
+node_modules/
+*.jks
+*.keystore
+!debug.keystore
+*.pfx
+*.pem
+.env
