@@ -21,8 +21,9 @@ android {
         applicationId = "com.phonecam.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionName = "0.2.0"
+        // The offset keeps versionCode above the builds made before release.yml existed (Android refuses downgrades).
+        versionCode = 100 + (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.0-local"
     }
 
     signingConfigs {

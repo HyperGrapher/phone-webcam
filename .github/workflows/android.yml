@@ -1,11 +1,16 @@
 name: android
+# Built and published by release.yml (pull requests and master). Not triggered on its own.
 on:
-  push:
-    branches: [dev, master]
-    tags: ['v*']
-    paths: ['android/**', 'protocol/**', '.github/workflows/android.yml']
-  pull_request:
-    paths: ['android/**', 'protocol/**', '.github/workflows/android.yml']
+  workflow_call:
+    inputs:
+      version_name:
+        description: Shown as the app version (for example 0.0.5 or dev-pr7)
+        type: string
+        default: dev
+    outputs:
+      signed:
+        description: "true when the APK is signed with the release key, false when debug-signed"
+        value: ${{ jobs.build.outputs.signed }}
 
 permissions:
   contents: read
@@ -13,8 +18,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # needed only to attach the APK to a release on v* tags
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
     defaults:
       run:
         working-directory: android
@@ -23,6 +28,7 @@ jobs:
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      APP_VERSION_NAME: ${{ inputs.version_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -58,20 +64,16 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/out"
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/out/PhoneCam-${GITHUB_REF_NAME//\//-}.apk"
+            cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/out/PhoneCam.apk"
           else
-            cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/out/PhoneCam-debug-${GITHUB_REF_NAME//\//-}.apk"
+            cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/out/PhoneCam.apk"
           fi
           ls -la "$RUNNER_TEMP/out"
           echo "APK_DIR=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
 
+      # Actions artifacts are always downloaded as a zip; the release job publishes the bare .apk.
       - uses: actions/upload-artifact@v4
         with:
           name: PhoneCam-android-apk
-          path: ${{ env.APK_DIR }}/*.apk
-
-      - name: Attach the signed APK to a GitHub Release (v* tags only)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.signing.outputs.signed == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "$APK_DIR"/*.apk --title "PhoneCam $GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
+          path: ${{ env.APK_DIR }}/PhoneCam.apk
+          retention-days: 7

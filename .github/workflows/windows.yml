@@ -1,8 +1,11 @@
 name: windows
+# Built and published by release.yml (pull requests and master). Not triggered on its own.
 on:
-  push:
-    branches: [dev, master]
-  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
@@ -68,6 +71,7 @@ jobs:
         with:
           name: virtual-camera-e2e
           path: e2e
+          retention-days: 7
       - name: Package zip
         shell: pwsh
         run: |
@@ -79,8 +83,10 @@ jobs:
           Copy-Item windows/filter/register.cmd, windows/filter/unregister.cmd dist/PhoneCam/
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, windows/filter/LICENSE-softcam dist/PhoneCam/
           Copy-Item windows/tools/fake-phone/fake_phone.py, windows/tools/fake-phone/phonecam_proto.py dist/PhoneCam/
-          Compress-Archive -Path dist/PhoneCam -DestinationPath PhoneCam-windows-x64.zip
+      # The artifact holds the plain files (GitHub zips an artifact once on download). The release job
+      # zips them once more only for the release asset, so nobody ever downloads a zip inside a zip.
       - uses: actions/upload-artifact@v4
         with:
           name: PhoneCam-windows-x64
-          path: PhoneCam-windows-x64.zip
+          path: dist/PhoneCam
+          retention-days: 7

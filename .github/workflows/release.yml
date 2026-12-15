@@ -1,0 +1,132 @@
+name: release
+
+# Pull request to master  -> a "dev build" pre-release (tag dev-pr-N), replaced on every push to the PR,
+#                            deleted when the PR is closed or merged.
+# Merge / push to master  -> a versioned release v<VERSION file>.<n>, for example v0.0.5.
+# Assets are a bare .apk (install it straight from the phone) and ONE zip for Windows.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || 'master' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  meta:
+    if: github.event_name != 'pull_request' || github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.m.outputs.tag }}
+      version: ${{ steps.m.outputs.version }}
+      dev: ${{ steps.m.outputs.dev }}
+      publish: ${{ steps.m.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "tag=dev-pr-$PR" >> "$GITHUB_OUTPUT"
+            echo "version=dev-pr$PR" >> "$GITHUB_OUTPUT"
+            echo "dev=true" >> "$GITHUB_OUTPUT"
+            # A pull request from a fork gets a read-only token: build and test it, but do not publish.
+            if [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; else echo "publish=false" >> "$GITHUB_OUTPUT"; fi
+          else
+            base=$(tr -d '[:space:]' < VERSION)          # "0.0"; edit the VERSION file to start a new 0.x line
+            last=$(git ls-remote --tags origin "refs/tags/v${base}.*" | sed -E 's#.*refs/tags/v[0-9]+\.[0-9]+\.([0-9]+)$#\1#' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+            next=$(( ${last:--1} + 1 ))
+            [ "$next" -ge 1 ] || next=1
+            echo "tag=v${base}.${next}" >> "$GITHUB_OUTPUT"
+            echo "version=${base}.${next}" >> "$GITHUB_OUTPUT"
+            echo "dev=false" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  android:
+    needs: meta
+    uses: ./.github/workflows/android.yml
+    with:
+      version_name: ${{ needs.meta.outputs.version }}
+    secrets: inherit
+
+  windows:
+    needs: meta
+    uses: ./.github/workflows/windows.yml
+
+  publish:
+    needs: [meta, android, windows]
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.meta.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PhoneCam-android-apk
+          path: apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: PhoneCam-windows-x64
+          path: win/PhoneCam
+      - name: Name the assets (one zip for Windows, bare APK)
+        run: |
+          mkdir out
+          cp apk/PhoneCam.apk "out/PhoneCam-${TAG}.apk"
+          (cd win && zip -qr "../out/PhoneCam-${TAG}-windows-x64.zip" PhoneCam)
+          ls -la out
+      - name: Publish
+        env:
+          SIGNED: ${{ needs.android.outputs.signed }}
+          DEV: ${{ needs.meta.outputs.dev }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          {
+            if [ "$DEV" = "true" ]; then
+              echo "Development build of pull request #$PR_NUMBER: $PR_TITLE"
+              echo
+              echo "Commit \`${SHA:0:7}\`. This build is replaced on every push to the pull request and removed when it closes."
+            fi
+            echo
+            echo "- **Phone:** download \`PhoneCam-${TAG}.apk\` on the phone and open it."
+            echo "- **PC:** download \`PhoneCam-${TAG}-windows-x64.zip\`, unzip it, run \`register.cmd\` once (see the README in the PR), then \`PhoneCam.exe\`."
+            if [ "$SIGNED" != "true" ]; then
+              echo
+              echo "> This APK is signed with a temporary debug key because no release signing key is set up. Android will not update an app that was signed with another key: uninstall the old PhoneCam first (you will have to pair again)."
+            fi
+          } > notes.md
+          # Replace an earlier release of the same tag (a newer push to the same pull request).
+          gh release delete "$TAG" --cleanup-tag --yes --repo "$repo" 2>/dev/null || true
+          if [ "$DEV" = "true" ]; then
+            gh release create "$TAG" out/* --repo "$repo" --target "$SHA" --prerelease \
+              --title "Dev build: PR #$PR_NUMBER" --notes-file notes.md
+          else
+            gh release create "$TAG" out/* --repo "$repo" --target "$SHA" --latest \
+              --title "PhoneCam $TAG" --notes-file notes.md --generate-notes
+          fi
+
+  cleanup:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Remove the dev build of this pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "dev-pr-${{ github.event.pull_request.number }}" --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true

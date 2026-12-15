@@ -52,6 +52,8 @@
   - `fake_phone.py` now speaks the encrypted protocol and answers discovery (`--qr` takes the pairing text); `phonecam_proto.py` checked against all vectors; end-to-end Python test over loopback runs in CI.
   - Not tested anywhere: the Windows app on a real PC (pair window drawing, tray, DPAPI file), discovery on a real LAN, the S7 Edge pairing UI, Wi-Fi off/on timing.
 
+- **Releases (in PR 7):** `release.yml` replaces the separate PR/dev triggers of `android.yml` and `windows.yml` (now reusable workflows). A pull request to master publishes a pre-release `dev-pr-N` (replaced on every push, deleted when the PR closes); a push to master publishes `v<VERSION>.<n>` (`VERSION` file holds `0.0`; bump it to start a new 0.x line). Assets: a bare `.apk` and one Windows zip (the Actions artifact holds plain files, so nothing is a zip inside a zip). Without signing secrets the APK is debug-signed and the release notes say so.
+
 ## Next
 - Owner runs the M5 checks (PR description). Then M6 (phone microphone to the PhoneMic virtual output).
 
