@@ -3,6 +3,8 @@
 
 #include <algorithm>
 
+#include "phonecam/core/layout.h"
+
 namespace phonecam {
 
 bool FrameConverter::init(ID3D11Device* device, int out_w, int out_h) {
@@ -72,14 +74,9 @@ const std::uint8_t* FrameConverter::convert(const DecodedFrame& f) {
     return nullptr;
   }
 
-  const double s = std::min(static_cast<double>(out_w_) / f.width,
-                            static_cast<double>(out_h_) / f.height);
-  const LONG dw = std::max<LONG>(2, static_cast<LONG>(f.width * s) & ~1);
-  const LONG dh = std::max<LONG>(2, static_cast<LONG>(f.height * s) & ~1);
-  RECT src{0, 0, f.width, f.height};
-  RECT dst{(out_w_ - dw) / 2, (out_h_ - dh) / 2, 0, 0};
-  dst.right = dst.left + dw;
-  dst.bottom = dst.top + dh;
+  const Placement pl = place_frame(f.width, f.height, out_w_, out_h_, fill_);
+  RECT src{pl.src.left, pl.src.top, pl.src.right, pl.src.bottom};
+  RECT dst{pl.dst.left, pl.dst.top, pl.dst.right, pl.dst.bottom};
   RECT full{0, 0, out_w_, out_h_};
   vctx_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &src);
   vctx_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dst);

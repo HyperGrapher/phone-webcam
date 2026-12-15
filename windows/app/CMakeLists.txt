@@ -1,4 +1,4 @@
-add_executable(PhoneCam WIN32 main.cpp phone_session.cpp settings_store.cpp pair_window.cpp
+add_executable(PhoneCam WIN32 main.cpp phone_session.cpp settings_store.cpp pair_window.cpp region_picker.cpp live_indicator.cpp
   ../third_party/qrcodegen/qrcodegen.cpp app.rc)
 target_include_directories(PhoneCam PRIVATE ../third_party/qrcodegen)
 target_link_libraries(PhoneCam PRIVATE phonecam_core phonecam_platform shell32 user32 gdi32 advapi32 dwmapi ole32)

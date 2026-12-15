@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT
+#include "region_picker.h"
+
+#include <algorithm>
+#include <string>
+
+#include "../platform/common/capture_exclusion.h"
+
+namespace phonecam {
+namespace {
+
+constexpr wchar_t kClass[] = L"PhoneCamRegionPicker";
+
+struct State {
+  POINT origin{};       // virtual-desktop position of the window's top-left
+  bool dragging = false;
+  bool done = false;
+  bool ok = false;
+  POINT a{}, b{};       // drag corners, client coordinates
+} g;
+
+RECT current_rect() {
+  return {(std::min)(g.a.x, g.b.x), (std::min)(g.a.y, g.b.y), (std::max)(g.a.x, g.b.x), (std::max)(g.a.y, g.b.y)};
+}
+
+LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_LBUTTONDOWN:
+      g.dragging = true;
+      g.a = g.b = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+      SetCapture(hwnd);
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    case WM_MOUSEMOVE:
+      if (g.dragging) {
+        g.b = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (g.dragging) {
+        g.dragging = false;
+        ReleaseCapture();
+        g.b = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        g.ok = true;
+        g.done = true;
+      }
+      return 0;
+    case WM_RBUTTONDOWN:
+      g.done = true;
+      return 0;
+    case WM_KEYDOWN:
+      if (wp == VK_ESCAPE) g.done = true;
+      return 0;
+    case WM_SETCURSOR:
+      SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+      return TRUE;
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC dc = BeginPaint(hwnd, &ps);
+      RECT c;
+      GetClientRect(hwnd, &c);
+      HBRUSH dark = CreateSolidBrush(RGB(10, 12, 14));
+      FillRect(dc, &c, dark);
+      DeleteObject(dark);
+      SetBkMode(dc, TRANSPARENT);
+      SetTextColor(dc, RGB(232, 234, 237));
+      HFONT font = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+      HGDIOBJ old = SelectObject(dc, font);
+      // The hint sits on the monitor under the mouse, not at the far corner of a multi-monitor desktop.
+      POINT mp;
+      GetCursorPos(&mp);
+      HMONITOR mon = MonitorFromPoint(mp, MONITOR_DEFAULTTOPRIMARY);
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      GetMonitorInfoW(mon, &mi);
+      RECT hint{mi.rcMonitor.left - g.origin.x, mi.rcMonitor.top - g.origin.y + 40, mi.rcMonitor.right - g.origin.x, mi.rcMonitor.top - g.origin.y + 90};
+      DrawTextW(dc, L"Drag to choose the area for the camera. Esc or right-click cancels.", -1, &hint, DT_CENTER | DT_SINGLELINE);
+      if (g.dragging || g.ok) {
+        const RECT r = current_rect();
+        HBRUSH inside = CreateSolidBrush(RGB(120, 124, 130));
+        FillRect(dc, &r, inside);
+        DeleteObject(inside);
+        HBRUSH red = CreateSolidBrush(RGB(231, 76, 60));
+        FrameRect(dc, &r, red);
+        RECT r2{r.left - 1, r.top - 1, r.right + 1, r.bottom + 1};
+        FrameRect(dc, &r2, red);
+        DeleteObject(red);
+        const std::wstring label = std::to_wstring(r.right - r.left) + L" x " + std::to_wstring(r.bottom - r.top);
+        RECT lr{r.left, (std::max)(0L, r.top - 30), r.left + 200, r.top};
+        DrawTextW(dc, label.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_BOTTOM);
+      }
+      SelectObject(dc, old);
+      DeleteObject(font);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+bool pick_region(IRect* out) {
+  HINSTANCE inst = GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = Proc;
+  wc.hInstance = inst;
+  wc.lpszClassName = kClass;
+  RegisterClassW(&wc);
+
+  const int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  g = State{};
+  g.origin = {x, y};
+  HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, kClass, L"PhoneCam region", WS_POPUP, x, y, w, h,
+                              nullptr, nullptr, inst, nullptr);
+  if (!hwnd) return false;
+  SetLayeredWindowAttributes(hwnd, 0, 150, LWA_ALPHA);
+  exclude_from_capture(hwnd);
+  ShowWindow(hwnd, SW_SHOW);
+  SetForegroundWindow(hwnd);
+  SetFocus(hwnd);
+
+  MSG msg;
+  while (!g.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  DestroyWindow(hwnd);
+  if (!g.ok) return false;
+  const RECT r = current_rect();
+  *out = {r.left + g.origin.x, r.top + g.origin.y, r.right + g.origin.x, r.bottom + g.origin.y};
+  return true;
+}
+
+}  // namespace phonecam

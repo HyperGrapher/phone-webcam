@@ -11,7 +11,10 @@
 #include <string>
 #include <thread>
 
+#include <optional>
+
 #include "../platform/link/phone_link.h"
+#include "source_spec.h"
 
 namespace phonecam {
 
@@ -28,7 +31,8 @@ class PhoneSession {
   ~PhoneSession() { stop(); }
   /// Starts a session. If one is already running, just shows its preview window.
   /// on_connected runs on the link thread after each successful handshake.
-  void start(const LinkConfig& config, std::function<void(const LinkConnected&)> on_connected,
+  /// Without a link config (not paired) the session still runs: the desktop can be the camera source.
+  void start(const std::optional<LinkConfig>& config, std::function<void(const LinkConnected&)> on_connected,
              const SessionOptions& options);
   /// Shows (or brings forward) the preview window of the running session.
   void show_preview();
@@ -49,11 +53,15 @@ class PhoneSession {
   };
   AudioStatus audio_status();
 
+  /// Switches the camera source. Takes effect within a few milliseconds; safe from any thread.
+  void set_source(const SourceSpec& spec);
+  SourceStatus source_status();
+
   /// Lip-sync correction in milliseconds (-200..200); positive delays the sound. Live.
   void set_audio_offset(int ms) { audio_offset_ms_ = ms; }
 
  private:
-  void run(LinkConfig config, std::function<void(const LinkConnected&)> on_connected, SessionOptions options);
+  void run(std::optional<LinkConfig> config, std::function<void(const LinkConnected&)> on_connected, SessionOptions options);
 
   std::thread thread_;
   std::atomic<bool> running_{false};
@@ -61,6 +69,10 @@ class PhoneSession {
   std::mutex status_mu_;
   LinkSnapshot status_;
   AudioStatus audio_;
+  std::mutex src_mu_;
+  SourceSpec pending_src_;
+  std::atomic<bool> src_dirty_{false};
+  SourceStatus src_status_;
   std::atomic<int> audio_offset_ms_{0};
 };
 
