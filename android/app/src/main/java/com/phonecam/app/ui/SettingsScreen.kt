@@ -11,6 +11,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import com.phonecam.engine.PhoneCamEngine
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -24,6 +26,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 
 @Composable
 fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = viewModel()) {
+    val pairing by PhoneCamEngine.pairingState.collectAsStateWithLifecycle()
     val diag by vm.diagnostics.collectAsStateWithLifecycle()
     val context = LocalContext.current
     Page("Settings", onBack) {
@@ -31,7 +34,15 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = viewModel()) {
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(ContentPadding),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("Pairing and the PC connection arrive in a later update.", color = Palette.Muted)
+            Text("Pairing", color = Palette.Text, fontSize = 16.sp)
+            Text(
+                pairing?.let { "Paired with ${it.pcName.ifBlank { "your PC" }}. Only that PC can connect." }
+                    ?: "Not paired. Open Pair with PC on the home screen.",
+                color = Palette.Muted, fontSize = 12.sp,
+            )
+            if (pairing != null) {
+                OutlinedButton(onClick = { PhoneCamEngine.unpair(context) }) { Text("Forget pairing") }
+            }
             Text("Camera and encoder diagnostics", color = Palette.Text, fontSize = 16.sp)
             Text(
                 "What this phone reports. If a quality you expect (for example 1080p60) is missing, copy this and send it.",

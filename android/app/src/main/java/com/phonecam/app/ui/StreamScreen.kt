@@ -47,10 +47,11 @@ import com.phonecam.engine.PhoneCamEngine
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun StreamScreen(onBack: () -> Unit, vm: StreamViewModel = viewModel()) {
+fun StreamScreen(onBack: () -> Unit, onPair: () -> Unit, vm: StreamViewModel = viewModel()) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val engine by vm.engine.collectAsStateWithLifecycle()
     val stats by vm.stats.collectAsStateWithLifecycle()
+    val pairing by vm.pairing.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val live = engine.state == EngineState.STARTING || engine.state == EngineState.STREAMING
 
@@ -117,11 +118,14 @@ fun StreamScreen(onBack: () -> Unit, vm: StreamViewModel = viewModel()) {
                 ui.mode?.let { Text("Bitrate ${"%.1f".format(it.bitrate / 1e6)} Mbps · H.264 Baseline", color = Palette.Muted, fontSize = 12.sp) }
 
                 SwitchRow("Send microphone", null, ui.mic, !live, Palette.Accent) { vm.setMic(it) }
-                SwitchRow(
-                    "Developer: unencrypted stream",
-                    "Testing only, until pairing exists. Anyone on your Wi-Fi could watch. Turn on only at home.",
-                    ui.debugPlaintext, !live, Palette.Danger,
-                ) { vm.setDebugPlaintext(it) }
+                if (pairing == null) {
+                    Card(colors = CardDefaults.cardColors(containerColor = Palette.Surface), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Pair with your PC first. Only a paired PC can connect, and the stream is encrypted.", color = Palette.Muted, fontSize = 12.sp)
+                            Button(onClick = onPair) { Text("Pair with PC") }
+                        }
+                    }
+                }
 
                 if (missing.isNotEmpty() && !live) {
                     Card(colors = CardDefaults.cardColors(containerColor = Palette.Surface)) {
@@ -142,7 +146,7 @@ fun StreamScreen(onBack: () -> Unit, vm: StreamViewModel = viewModel()) {
                         else if (missing.isEmpty()) vm.start()
                         else launcher.launch(missing.toTypedArray())
                     },
-                    enabled = ui.mode != null,
+                    enabled = ui.mode != null && (pairing != null || live),
                     modifier = Modifier.fillMaxWidth(),
                     colors = if (live) ButtonDefaults.buttonColors(containerColor = Palette.Danger) else ButtonDefaults.buttonColors(),
                 ) { Text(if (live) "Stop" else "Start streaming") }
@@ -151,11 +155,8 @@ fun StreamScreen(onBack: () -> Unit, vm: StreamViewModel = viewModel()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("State: ${engine.state.name.lowercase()}", color = Palette.Text)
                         engine.message?.let { Text(it, color = Palette.Danger) }
-                        if (engine.state == EngineState.STREAMING && ui.debugPlaintext && engine.address != null) {
-                            Text("PC connects to ${engine.address}:${engine.port ?: 47110}", color = Palette.Text)
-                        }
-                        if (engine.state == EngineState.STREAMING && !ui.debugPlaintext) {
-                            Text("Encoding only: nothing is listening yet. Pairing arrives later.", color = Palette.Muted, fontSize = 12.sp)
+                        if (engine.state == EngineState.STREAMING && engine.address != null) {
+                            Text("This phone: ${engine.address}:${engine.port ?: 47110}", color = Palette.Muted, fontSize = 12.sp)
                         }
                         stats?.let {
                             Text(

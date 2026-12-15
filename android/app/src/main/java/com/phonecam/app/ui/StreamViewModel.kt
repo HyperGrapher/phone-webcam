@@ -22,8 +22,6 @@ data class StreamUi(
     val camera: CameraOption? = null,
     val mode: QualityMode? = null,
     val mic: Boolean = true,
-    /** DEBUG ONLY until pairing exists (M5). */
-    val debugPlaintext: Boolean = false,
     val loadError: String? = null,
 )
 
@@ -32,6 +30,7 @@ class StreamViewModel(app: Application) : AndroidViewModel(app) {
     val ui: StateFlow<StreamUi> = _ui.asStateFlow()
     val engine = PhoneCamEngine.state
     val stats = PhoneCamEngine.stats
+    val pairing = PhoneCamEngine.pairingState
 
     init {
         viewModelScope.launch {
@@ -48,7 +47,6 @@ class StreamViewModel(app: Application) : AndroidViewModel(app) {
     fun selectCamera(c: CameraOption) = _ui.update { it.copy(camera = c, mode = defaultMode(c)) }
     fun selectMode(m: QualityMode) = _ui.update { it.copy(mode = m) }
     fun setMic(on: Boolean) = _ui.update { it.copy(mic = on) }
-    fun setDebugPlaintext(on: Boolean) = _ui.update { it.copy(debugPlaintext = on) }
 
     fun start() {
         val s = _ui.value
@@ -56,7 +54,7 @@ class StreamViewModel(app: Application) : AndroidViewModel(app) {
         val mode = s.mode ?: return
         PhoneCamEngine.start(
             getApplication(),
-            StreamConfig(cam.id, mode.width, mode.height, mode.fps, mode.bitrate, s.mic, debugPlaintext = s.debugPlaintext),
+            StreamConfig(cam.id, mode.width, mode.height, mode.fps, mode.bitrate, s.mic),
         )
     }
 
