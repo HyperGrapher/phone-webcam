@@ -2,7 +2,8 @@ find_package(doctest CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 
 add_executable(phonecam_core_tests
-  main.cpp version_test.cpp crypto_test.cpp handshake_test.cpp frame_test.cpp fuzz_test.cpp)
+  main.cpp version_test.cpp crypto_test.cpp handshake_test.cpp frame_test.cpp fuzz_test.cpp
+  plain_frame_test.cpp pipeline_test.cpp)
 target_link_libraries(phonecam_core_tests PRIVATE phonecam_core doctest::doctest
                       nlohmann_json::nlohmann_json)
 target_compile_definitions(phonecam_core_tests PRIVATE

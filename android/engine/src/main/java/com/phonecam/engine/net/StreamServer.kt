@@ -108,7 +108,13 @@ class StreamServer(
                     while (true) {
                         val f = reader.next() ?: break
                         when (f.type) {
-                            FrameType.PING -> queue.offer(FrameType.PONG, 0, f.ptsUs, ByteArray(0))
+                            FrameType.PING -> {
+                                // pts echoes the PC's ping; the body carries the phone clock (same clock as
+                                // the video pts) so the PC can estimate the offset.
+                                val now = android.os.SystemClock.elapsedRealtimeNanos() / 1000
+                                val body = ByteArray(8) { (now shr (8 * it)).toByte() }
+                                queue.offer(FrameType.PONG, 0, f.ptsUs, body)
+                            }
                             FrameType.CONTROL -> try {
                                 val j = JSONObject(String(f.body, Charsets.UTF_8))
                                 if (j.optString("t") == "bye") { close(); return }
