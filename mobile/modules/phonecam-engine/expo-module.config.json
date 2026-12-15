@@ -1,4 +1,0 @@
-{
-  "platforms": ["android"],
-  "android": { "modules": ["com.phonecam.engine.PhoneCamEngineModule"] }
-}
