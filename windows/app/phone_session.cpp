@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "preview_session.h"
+#include "phone_session.h"
 
 #include <d3d11.h>
 #include <dwmapi.h>
@@ -12,6 +12,8 @@
 #include "../platform/common/clock.h"
 #include "../platform/decode/h264_decoder.h"
 #include "../platform/link/phone_link.h"
+#include "../platform/output/camera_output.h"
+#include "../platform/render/frame_converter.h"
 #include "../platform/render/preview_renderer.h"
 #include "phonecam/core/stats.h"
 
@@ -19,6 +21,8 @@ namespace phonecam {
 namespace {
 
 constexpr wchar_t kPreviewClass[] = L"PhoneCamPreviewWindow";
+constexpr UINT kMsgShow = WM_APP + 10;
+constexpr UINT kMsgStop = WM_APP + 11;
 
 LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
@@ -29,7 +33,15 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND:
       return 1;
-    case WM_CLOSE:
+    case WM_CLOSE:  // closing the preview only hides it; the camera keeps running
+      ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    case kMsgShow:
+      ShowWindow(hwnd, SW_SHOWNORMAL);
+      ShowWindow(hwnd, SW_RESTORE);
+      SetForegroundWindow(hwnd);
+      return 0;
+    case kMsgStop:
       DestroyWindow(hwnd);
       return 0;
     case WM_DESTROY:
@@ -58,7 +70,7 @@ struct Overlay {
   std::wstring text(const std::wstring& host, const LinkSnapshot& link, bool hardware,
                     const wchar_t* decoder_error, double shown_fps, double recv_screen_avg_ms,
                     double recv_screen_max_ms, double enc_screen_avg_ms, double enc_screen_max_ms,
-                    bool have_frame) const {
+                    bool have_frame, const std::wstring& camera_line) const {
     std::wostringstream o;
     o << std::fixed << std::setprecision(1);
     o << L"PhoneCam debug preview   " << (hardware ? L"[hardware decode]" : L"[software decode]")
@@ -89,6 +101,7 @@ struct Overlay {
         }
       }
     }
+    if (!camera_line.empty()) o << camera_line << L"\n";
     if (decoder_error && *decoder_error) o << L"decoder: " << decoder_error << L"\n";
     return o.str();
   }
@@ -96,25 +109,27 @@ struct Overlay {
 
 }  // namespace
 
-void PreviewSession::start(const std::string& host, unsigned short port) {
+void PhoneSession::start(const std::string& host, unsigned short port,
+                         const SessionOptions& options) {
   if (running_) {
-    if (HWND h = hwnd_.load()) {
-      ShowWindow(h, SW_RESTORE);
-      SetForegroundWindow(h);
-    }
+    show_preview();
     return;
   }
   if (thread_.joinable()) thread_.join();
   running_ = true;
-  thread_ = std::thread([this, host, port] { run(host, port); });
+  thread_ = std::thread([this, host, port, options] { run(host, port, options); });
 }
 
-void PreviewSession::stop() {
-  if (HWND h = hwnd_.load()) PostMessageW(h, WM_CLOSE, 0, 0);
+void PhoneSession::show_preview() {
+  if (HWND h = hwnd_.load()) PostMessageW(h, kMsgShow, 0, 0);
+}
+
+void PhoneSession::stop() {
+  if (HWND h = hwnd_.load()) PostMessageW(h, kMsgStop, 0, 0);
   if (thread_.joinable()) thread_.join();
 }
 
-void PreviewSession::run(std::string host, unsigned short port) {
+void PhoneSession::run(std::string host, unsigned short port, SessionOptions options) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool mf_ok = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
 
@@ -127,7 +142,7 @@ void PreviewSession::run(std::string host, unsigned short port) {
     wc.lpszClassName = kPreviewClass;
     RegisterClassW(&wc);
     const std::wstring title = L"PhoneCam preview - " + widen(host);
-    HWND hwnd = CreateWindowExW(0, kPreviewClass, title.c_str(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    HWND hwnd = CreateWindowExW(0, kPreviewClass, title.c_str(), WS_OVERLAPPEDWINDOW | (options.show_preview ? WS_VISIBLE : 0),
                                 CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, nullptr, nullptr, inst,
                                 nullptr);
     if (hwnd) {
@@ -153,6 +168,22 @@ void PreviewSession::run(std::string host, unsigned short port) {
     }
     if (hwnd) SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&renderer));
 
+    // The virtual camera: shared memory read by the PhoneCam DirectShow filter.
+    FrameConverter converter;
+    CameraOutput camera;
+    std::wstring camera_problem;
+    if (ready) {
+      if (!converter.init(device.Get(), options.out_width, options.out_height)) {
+        camera_problem = L"virtual camera: could not set up the converter";
+      } else if (!camera.open(options.out_width, options.out_height, options.out_fps)) {
+        camera_problem = L"virtual camera: could not create the shared memory (is another PhoneCam running?)";
+      }
+    }
+    const std::int64_t out_interval_us = static_cast<std::int64_t>(1e6 / options.out_fps);
+    const std::uint8_t* last_bgr = nullptr;  // last converted picture, valid until the next convert
+    std::int64_t last_send_us = 0, last_frame_us = 0, last_consumer_check = 0;
+    bool consumer = false;
+
     if (ready) link.start(host, port);
 
     DecodedFrame last;
@@ -166,8 +197,8 @@ void PreviewSession::run(std::string host, unsigned short port) {
     bool quit = hwnd == nullptr;
     while (!quit) {
       HANDLE ev = ready ? link.video_event() : nullptr;
-      const DWORD r = MsgWaitForMultipleObjects(ev ? 1 : 0, ev ? &ev : nullptr, FALSE, 100,
-                                                QS_ALLINPUT);
+      const DWORD r = MsgWaitForMultipleObjects(ev ? 1 : 0, ev ? &ev : nullptr, FALSE,
+                                                camera.is_open() ? 15 : 100, QS_ALLINPUT);
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) quit = true;
         TranslateMessage(&msg);
@@ -189,6 +220,7 @@ void PreviewSession::run(std::string host, unsigned short port) {
                 have_frame = true;
                 new_frame = true;
                 const std::int64_t now = steady_us();
+                last_frame_us = now;
                 recv_screen.add(now, now - au.recv_us);
                 if (link.snapshot().clock_ready) {
                   enc_screen.add(now, now - link.to_pc_us(au.pts_us));
@@ -214,7 +246,33 @@ void PreviewSession::run(std::string host, unsigned short port) {
       }
 
       const std::int64_t now = steady_us();
-      if (new_frame || now - last_draw > 200'000) {
+
+      // Virtual camera output: send a new picture as soon as it is decoded (at most out_fps),
+      // and repeat the last one if the phone is late, so apps keep getting frames. After one
+      // second without a picture we stop sending and the filter shows "no source".
+      if (camera.is_open() && ready) {
+        if (now - last_consumer_check > 200'000) {
+          last_consumer_check = now;
+          consumer = camera.consumer_connected();
+        }
+        const bool phone_ok =
+            have_frame && last_frame_us != 0 && now - last_frame_us < 1'000'000;
+        if (consumer && phone_ok) {
+          if (new_frame && now - last_send_us >= out_interval_us / 2) {
+            if (const std::uint8_t* bgr = converter.convert(last)) {
+              last_bgr = bgr;
+              camera.send(bgr);
+              last_send_us = now;
+            }
+          } else if (!new_frame && last_bgr && now - last_send_us >= out_interval_us * 3 / 2) {
+            camera.send(last_bgr);
+            last_send_us = now;
+          }
+        }
+      }
+
+      const bool visible = hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+      if (visible && (new_frame || now - last_draw > 200'000)) {
         last_draw = now;
         const LinkSnapshot snap = ready ? link.snapshot() : LinkSnapshot{};
         std::wstring text;
@@ -225,7 +283,13 @@ void PreviewSession::run(std::string host, unsigned short port) {
           text = ov.text(whost, snap, decoder.hardware(), decoder.error_text(), shown.per_second(now),
                          recv_screen.average(now) / 1000.0, recv_screen.maximum(now) / 1000.0,
                          enc_screen.average(now) / 1000.0, enc_screen.maximum(now) / 1000.0,
-                         have_frame);
+                         have_frame,
+                         !camera_problem.empty()
+                             ? camera_problem
+                             : L"virtual camera: " + std::to_wstring(options.out_width) + L"x" +
+                                   std::to_wstring(options.out_height) + L" @" +
+                                   std::to_wstring(static_cast<int>(options.out_fps)) +
+                                   (consumer ? L", an app is using it" : L", no app is using it"));
         }
         if (!renderer.present(have_frame && snap.state == LinkState::Connected ? &last : nullptr,
                               text)) {
@@ -236,6 +300,7 @@ void PreviewSession::run(std::string host, unsigned short port) {
     }
 
     link.stop();
+    camera.close();
     last = DecodedFrame{};
     decoder.shutdown();
     if (hwnd) {

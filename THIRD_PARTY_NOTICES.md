@@ -2,10 +2,17 @@
 
 ## tshino/softcam (MIT)
 
-The PhoneCam DirectShow filter (`windows/filter/`, from milestone M4) is a fork of
-[tshino/softcam](https://github.com/tshino/softcam), MIT licensed. The upstream
-copyright and licence text will be reproduced verbatim in `windows/filter/LICENSE-softcam`
-when the fork is imported, and must be kept.
+The PhoneCam DirectShow filter (`windows/filter/`) is a fork of
+[tshino/softcam](https://github.com/tshino/softcam) (commit a483180), MIT licensed.
+Copyright (c) 2020 tshino. The upstream licence text is reproduced verbatim in
+`windows/filter/LICENSE-softcam` and must be kept.
+
+## Microsoft DirectShow base classes (MIT)
+
+`windows/filter/baseclasses/` is the DirectShow Base Classes library from
+[Microsoft Windows-classic-samples](https://github.com/microsoft/Windows-classic-samples)
+(Samples/Win7Samples/multimedia/directshow/baseclasses), Copyright (c) Microsoft Corporation,
+provided under the MIT licence, taken unchanged from softcam's copy.
 
 ## Not used
 
