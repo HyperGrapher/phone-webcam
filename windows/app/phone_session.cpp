@@ -66,6 +66,17 @@ bool create_device(ComPtr<ID3D11Device>& dev) {
 
 std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
+const wchar_t* problem_text(LinkProblem p) {
+  switch (p) {
+    case LinkProblem::WrongKey: return L"the phone does not share this PC's key. Pair the phone again.";
+    case LinkProblem::PhoneRefused: return L"the phone refused this PC. It may be paired with another PC. Pair again.";
+    case LinkProblem::OtherPhone: return L"another phone answered; this PC is paired with a different phone.";
+    case LinkProblem::ProtocolError: return L"the connection was broken by invalid data.";
+    case LinkProblem::None: break;
+  }
+  return L"";
+}
+
 struct Overlay {
   std::wstring text(const std::wstring& host, const LinkSnapshot& link, bool hardware,
                     const wchar_t* decoder_error, double shown_fps, double recv_screen_avg_ms,
@@ -73,15 +84,13 @@ struct Overlay {
                     bool have_frame, const std::wstring& camera_line) const {
     std::wostringstream o;
     o << std::fixed << std::setprecision(1);
-    o << L"PhoneCam debug preview   " << (hardware ? L"[hardware decode]" : L"[software decode]")
-      << L"\n";
-    o << L"phone " << host << L"   ";
+    o << L"PhoneCam preview   " << (hardware ? L"[hardware decode]" : L"[software decode]") << L"\n";
     if (link.state == LinkState::Connected) {
-      o << L"connected";
+      o << L"phone " << host << L"   connected, encrypted\n";
     } else {
-      o << L"waiting for the phone (start streaming in the app, debug unencrypted on)...";
+      o << L"searching for the paired phone (open the app, tap Start streaming)...\n";
+      if (link.problem != LinkProblem::None) o << L"problem: " << problem_text(link.problem) << L"\n";
     }
-    o << L"\n";
     if (link.caps) {
       o << L"requested " << link.caps->width << L"x" << link.caps->height << L" @" << link.caps->fps
         << L" fps, " << link.caps->bitrate / 1e6 << L" Mbit/s\n";
@@ -109,7 +118,12 @@ struct Overlay {
 
 }  // namespace
 
-void PhoneSession::start(const std::string& host, unsigned short port,
+LinkSnapshot PhoneSession::status() {
+  std::lock_guard<std::mutex> lk(status_mu_);
+  return status_;
+}
+
+void PhoneSession::start(const LinkConfig& config, std::function<void(const LinkConnected&)> on_connected,
                          const SessionOptions& options) {
   if (running_) {
     show_preview();
@@ -117,7 +131,9 @@ void PhoneSession::start(const std::string& host, unsigned short port,
   }
   if (thread_.joinable()) thread_.join();
   running_ = true;
-  thread_ = std::thread([this, host, port, options] { run(host, port, options); });
+  thread_ = std::thread([this, config, on_connected = std::move(on_connected), options]() mutable {
+    run(config, std::move(on_connected), options);
+  });
 }
 
 void PhoneSession::show_preview() {
@@ -129,7 +145,8 @@ void PhoneSession::stop() {
   if (thread_.joinable()) thread_.join();
 }
 
-void PhoneSession::run(std::string host, unsigned short port, SessionOptions options) {
+void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected&)> on_connected,
+                       SessionOptions options) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool mf_ok = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
 
@@ -141,7 +158,7 @@ void PhoneSession::run(std::string host, unsigned short port, SessionOptions opt
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kPreviewClass;
     RegisterClassW(&wc);
-    const std::wstring title = L"PhoneCam preview - " + widen(host);
+    const std::wstring title = L"PhoneCam preview";
     HWND hwnd = CreateWindowExW(0, kPreviewClass, title.c_str(), WS_OVERLAPPEDWINDOW | (options.show_preview ? WS_VISIBLE : 0),
                                 CW_USEDEFAULT, CW_USEDEFAULT, 1280, 760, nullptr, nullptr, inst,
                                 nullptr);
@@ -184,14 +201,13 @@ void PhoneSession::run(std::string host, unsigned short port, SessionOptions opt
     std::int64_t last_send_us = 0, last_frame_us = 0, last_consumer_check = 0;
     bool consumer = false;
 
-    if (ready) link.start(host, port);
+    if (ready) link.start(config, std::move(on_connected));
 
     DecodedFrame last;
     bool have_frame = false;
     RateMeter shown;
     WindowStat recv_screen, enc_screen;
-    std::int64_t last_draw = 0;
-    const std::wstring whost = widen(host + ":" + std::to_string(port));
+    std::int64_t last_draw = 0, last_status = 0;
 
     MSG msg;
     bool quit = hwnd == nullptr;
@@ -247,6 +263,13 @@ void PhoneSession::run(std::string host, unsigned short port, SessionOptions opt
 
       const std::int64_t now = steady_us();
 
+      if (ready && now - last_status > 100'000) {
+        last_status = now;
+        const LinkSnapshot snap = link.snapshot();
+        std::lock_guard<std::mutex> lk(status_mu_);
+        status_ = snap;
+      }
+
       // Virtual camera output: send a new picture as soon as it is decoded (at most out_fps),
       // and repeat the last one if the phone is late, so apps keep getting frames. After one
       // second without a picture we stop sending and the filter shows "no source".
@@ -280,7 +303,7 @@ void PhoneSession::run(std::string host, unsigned short port, SessionOptions opt
           text = std::wstring(L"PhoneCam debug preview\n") + fatal;
         } else {
           Overlay ov;
-          text = ov.text(whost, snap, decoder.hardware(), decoder.error_text(), shown.per_second(now),
+          text = ov.text(widen(snap.host), snap, decoder.hardware(), decoder.error_text(), shown.per_second(now),
                          recv_screen.average(now) / 1000.0, recv_screen.maximum(now) / 1000.0,
                          enc_screen.average(now) / 1000.0, enc_screen.maximum(now) / 1000.0,
                          have_frame,
@@ -300,6 +323,10 @@ void PhoneSession::run(std::string host, unsigned short port, SessionOptions opt
     }
 
     link.stop();
+    {
+      std::lock_guard<std::mutex> lk(status_mu_);
+      status_ = LinkSnapshot{};
+    }
     camera.close();
     last = DecodedFrame{};
     decoder.shutdown();

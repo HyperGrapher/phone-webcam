@@ -1,41 +1,46 @@
 // SPDX-License-Identifier: MIT
-// PhoneCam.exe: a single-instance tray icon. M3 adds the debug phone preview window.
+// PhoneCam.exe: a single-instance tray app. Pairs with the phone (QR code), finds it on the Wi-Fi
+// automatically, and feeds its picture to the PhoneCam virtual camera.
 #include <windows.h>
 #include <shellapi.h>
 
 #include <cwchar>
+#include <memory>
 #include <string>
 
-#include "phonecam/core/version.h"
+#include "pair_window.h"
 #include "phone_session.h"
+#include "phonecam/core/version.h"
 #include "resource.h"
+#include "settings_store.h"
 
 namespace {
 
+using phonecam::LinkConfig;
+using phonecam::LinkConnected;
+using phonecam::LinkProblem;
+using phonecam::LinkSnapshot;
+using phonecam::LinkState;
+
 constexpr UINT kTrayMsg = WM_APP + 1;
+constexpr UINT kMsgConnected = WM_APP + 2;  // lParam: LinkConnected* (heap, freed by the handler)
 constexpr UINT kCmdQuit = 1001;
 constexpr UINT kCmdPreview = 1002;
-constexpr UINT kCmdDisconnect = 1003;
-constexpr unsigned short kPhonePort = 47110;
+constexpr UINT kCmdPair = 1004;
+constexpr UINT kCmdForget = 1005;
+constexpr UINT kCmdManual = 1006;
+constexpr UINT kCmdAuto = 1007;
+constexpr UINT_PTR kTipTimer = 1;
 constexpr wchar_t kClass[] = L"PhoneCamTrayWindow";
 constexpr wchar_t kMutex[] = L"Local\\PhoneCam.SingleInstance";
 
 NOTIFYICONDATAW g_nid{};
+HWND g_hwnd = nullptr;
 phonecam::PhoneSession g_session;
 phonecam::SessionOptions g_options;
-
-std::wstring LoadLastHost() {
-  wchar_t buf[128] = L"";
-  DWORD size = sizeof(buf);
-  RegGetValueW(HKEY_CURRENT_USER, L"Software\\PhoneCam", L"DebugHost", RRF_RT_REG_SZ, nullptr, buf,
-               &size);
-  return buf;
-}
-
-void SaveLastHost(const std::wstring& host) {
-  RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\PhoneCam", L"DebugHost", REG_SZ, host.c_str(),
-                  static_cast<DWORD>((host.size() + 1) * sizeof(wchar_t)));
-}
+phonecam::SettingsStore g_store;
+phonecam::Settings g_settings;  // UI thread only
+bool g_manual = false;          // connected by typed address instead of automatic search
 
 std::string Narrow(const std::wstring& w) {
   std::string s;
@@ -43,10 +48,99 @@ std::string Narrow(const std::wstring& w) {
   return s;
 }
 
+std::wstring Widen(const std::string& s) {
+  if (s.empty()) return {};
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  std::wstring w(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+  return w;
+}
+
+// Starts (or restarts) the session with the stored pairing. The preview window stays hidden unless asked.
+bool StartSession(const std::string& manual_host, bool show_preview) {
+  const auto key = phonecam::pair_key_of(g_settings);
+  if (!key || !g_settings.pc_id) return false;
+  g_session.stop();
+  LinkConfig cfg;
+  cfg.key = *key;
+  cfg.pc_id = *g_settings.pc_id;
+  cfg.phone_id = g_settings.phone_id;
+  cfg.manual_host = manual_host;
+  cfg.last_host = g_settings.last_host;
+  cfg.port = g_settings.last_port;
+  g_manual = !manual_host.empty();
+  phonecam::SessionOptions opt = g_options;
+  opt.show_preview = show_preview;
+  HWND notify = g_hwnd;
+  g_session.start(cfg, [notify](const LinkConnected& c) {
+    PostMessageW(notify, kMsgConnected, 0, reinterpret_cast<LPARAM>(new LinkConnected(c)));
+  }, opt);
+  return true;
+}
+
+std::wstring StatusLine() {
+  if (!g_settings.paired()) return L"Not paired";
+  if (!g_session.running()) return L"Paired, not running";
+  const LinkSnapshot s = g_session.status();
+  const std::wstring phone = g_settings.phone_name.empty() ? L"phone" : Widen(g_settings.phone_name);
+  switch (s.state) {
+    case LinkState::Connected: return L"Connected to " + phone;
+    case LinkState::Connecting: return L"Connecting to " + phone + L"...";
+    case LinkState::Searching: break;
+  }
+  switch (s.problem) {
+    case LinkProblem::WrongKey: return L"Phone has a different key: pair again";
+    case LinkProblem::PhoneRefused: return L"Phone refused this PC: pair again";
+    case LinkProblem::OtherPhone: return L"Another phone answered: pair again to switch phones";
+    default: break;
+  }
+  return L"Searching for " + phone + L"...";
+}
+
+std::wstring PairStatusLine() {
+  if (!g_session.running()) return L"Starting...";
+  const LinkSnapshot s = g_session.status();
+  if (s.state == LinkState::Connected) {
+    const std::wstring phone = g_settings.phone_name.empty() ? L"The phone" : Widen(g_settings.phone_name);
+    return phone + L" is paired and connected. You can close this window.";
+  }
+  return L"Waiting for the phone to scan the code and start streaming...";
+}
+
+void SavePairingEvent(const LinkConnected& c) {
+  g_settings.last_host = c.host;
+  g_settings.last_port = c.port;
+  if (!g_settings.phone_id) g_settings.phone_id = c.phone_id;
+  if (!c.phone_name.empty()) g_settings.phone_name = c.phone_name;
+  g_store.save(g_settings);
+}
+
+void DoPair(HWND owner) {
+  const auto info = phonecam::create_pairing(g_settings);
+  if (!info) {
+    MessageBoxW(owner, L"Could not create a pairing key. Windows refused to protect it for your account.", L"PhoneCam", MB_ICONERROR);
+    return;
+  }
+  g_store.save(g_settings);
+  StartSession({}, false);
+  phonecam::show_pair_window(owner, phonecam::make_pairing_uri(*info), PairStatusLine);
+}
+
+void DoForget(HWND owner) {
+  if (MessageBoxW(owner, L"Forget the paired phone? You will need to scan a new QR code.", L"PhoneCam",
+                  MB_YESNO | MB_ICONQUESTION) != IDYES) {
+    return;
+  }
+  g_session.stop();
+  phonecam::close_pair_window();
+  phonecam::clear_pairing(g_settings);
+  g_store.save(g_settings);
+}
+
 INT_PTR CALLBACK ConnectProc(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
   switch (msg) {
     case WM_INITDIALOG:
-      SetDlgItemTextW(dlg, IDC_IP, LoadLastHost().c_str());
+      SetDlgItemTextW(dlg, IDC_IP, Widen(g_settings.last_host).c_str());
       return TRUE;
     case WM_COMMAND:
       if (LOWORD(wp) == IDOK) {
@@ -56,8 +150,7 @@ INT_PTR CALLBACK ConnectProc(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
         while (!host.empty() && host.back() == L' ') host.pop_back();
         while (!host.empty() && host.front() == L' ') host.erase(host.begin());
         if (host.empty()) return TRUE;
-        SaveLastHost(host);
-        g_session.start(Narrow(host), kPhonePort, g_options);
+        StartSession(Narrow(host), true);
         EndDialog(dlg, IDOK);
         return TRUE;
       }
@@ -70,9 +163,9 @@ INT_PTR CALLBACK ConnectProc(HWND dlg, UINT msg, WPARAM wp, LPARAM) {
   return FALSE;
 }
 
-void AskAndConnect(HWND owner) {
-  if (g_session.running()) {
-    g_session.show_preview();
+void AskManual(HWND owner) {
+  if (!g_settings.paired()) {
+    MessageBoxW(owner, L"Pair a phone first (Pair phone...). The connection is always encrypted and needs the pairing.", L"PhoneCam", MB_ICONINFORMATION);
     return;
   }
   DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_CONNECT), owner, ConnectProc, 0);
@@ -89,12 +182,24 @@ void AddTrayIcon(HWND hwnd) {
   Shell_NotifyIconW(NIM_ADD, &g_nid);
 }
 
+void UpdateTip() {
+  const std::wstring tip = L"PhoneCam: " + StatusLine();
+  if (tip == g_nid.szTip) return;
+  wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
+  g_nid.uFlags = NIF_TIP;
+  Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
 void ShowMenu(HWND hwnd) {
   HMENU menu = CreatePopupMenu();
-  AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"PhoneCam");
-  AppendMenuW(menu, MF_STRING, kCmdPreview,
-              g_session.running() ? L"Show phone preview" : L"Connect to phone...");
-  if (g_session.running()) AppendMenuW(menu, MF_STRING, kCmdDisconnect, L"Disconnect phone");
+  AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, StatusLine().c_str());
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCmdPair, g_settings.paired() ? L"Pair a new phone..." : L"Pair phone...");
+  if (g_settings.paired()) AppendMenuW(menu, MF_STRING, kCmdForget, L"Forget pairing");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  if (g_session.running()) AppendMenuW(menu, MF_STRING, kCmdPreview, L"Show phone preview");
+  AppendMenuW(menu, MF_STRING, kCmdManual, L"Connect by IP address...");
+  if (g_manual) AppendMenuW(menu, MF_STRING, kCmdAuto, L"Search for the phone automatically");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit");
   POINT pt;
@@ -107,17 +212,35 @@ void ShowMenu(HWND hwnd) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE:
+      g_hwnd = hwnd;
       AddTrayIcon(hwnd);
+      SetTimer(hwnd, kTipTimer, 2000, nullptr);
+      return 0;
+    case WM_TIMER:
+      if (wp == kTipTimer) UpdateTip();
       return 0;
     case kTrayMsg:
       if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) ShowMenu(hwnd);
+      if (LOWORD(lp) == WM_LBUTTONDBLCLK && !g_settings.paired()) DoPair(hwnd);
       return 0;
+    case kMsgConnected: {
+      std::unique_ptr<LinkConnected> c(reinterpret_cast<LinkConnected*>(lp));
+      SavePairingEvent(*c);
+      return 0;
+    }
     case WM_COMMAND:
-      if (LOWORD(wp) == kCmdQuit) DestroyWindow(hwnd);
-      if (LOWORD(wp) == kCmdPreview) AskAndConnect(hwnd);
-      if (LOWORD(wp) == kCmdDisconnect) g_session.stop();
+      switch (LOWORD(wp)) {
+        case kCmdQuit: DestroyWindow(hwnd); break;
+        case kCmdPair: DoPair(hwnd); break;
+        case kCmdForget: DoForget(hwnd); break;
+        case kCmdPreview: g_session.show_preview(); break;
+        case kCmdManual: AskManual(hwnd); break;
+        case kCmdAuto: StartSession({}, false); break;
+      }
       return 0;
     case WM_DESTROY:
+      KillTimer(hwnd, kTipTimer);
+      phonecam::close_pair_window();
       g_session.stop();
       Shell_NotifyIconW(NIM_DELETE, &g_nid);
       PostQuitMessage(0);
@@ -132,21 +255,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutex);
   if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
+  g_settings = g_store.load();
+
   WNDCLASSW wc{};
   wc.lpfnWndProc = WndProc;
   wc.hInstance = inst;
   wc.lpszClassName = kClass;
   RegisterClassW(&wc);
   // Message-only window: receives tray and (later) hotkey messages.
-  HWND hwnd = CreateWindowExW(0, kClass, L"PhoneCam", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst,
-                              nullptr);
+  HWND hwnd = CreateWindowExW(0, kClass, L"PhoneCam", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
   if (!hwnd) return 1;
 
-  // Developer shortcut: PhoneCam.exe --phone 192.168.1.20 opens the preview straight away.
+  // Developer shortcuts: --out 1920x1080 sets the camera size, --phone IP connects to that address
+  // (still encrypted: the PC must be paired).
+  std::string manual;
   int argc = 0;
   if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
     for (int i = 1; i + 1 < argc; ++i) {
-      if (std::wstring(argv[i]) == L"--out") {  // e.g. --out 1920x1080 (multiples of 4)
+      if (std::wstring(argv[i]) == L"--out") {  // multiples of 4
         int w = 0, h = 0;
         if (swscanf_s(argv[i + 1], L"%dx%d", &w, &h) == 2 && w >= 160 && h >= 120 && w <= 4096 &&
             h <= 4096 && w % 4 == 0 && h % 4 == 0) {
@@ -154,12 +280,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
           g_options.out_height = h;
         }
       }
-      if (std::wstring(argv[i]) == L"--phone") {
-        g_session.start(Narrow(argv[i + 1]), kPhonePort, g_options);
-      }
+      if (std::wstring(argv[i]) == L"--phone") manual = Narrow(argv[i + 1]);
     }
     LocalFree(argv);
   }
+
+  // Paired already: start looking for the phone right away, so the camera works after a reboot with
+  // nothing to click. The preview window stays hidden until asked for.
+  if (g_settings.paired()) StartSession(manual, !manual.empty());
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

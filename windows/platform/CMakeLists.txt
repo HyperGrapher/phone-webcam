@@ -12,6 +12,9 @@ target_compile_definitions(phonecam_sender PRIVATE _CRT_SECURE_NO_WARNINGS)
 # Network, Media Foundation decode, D3D11 preview and virtual camera output (M3, M4).
 add_library(phonecam_platform STATIC
   net/tcp_socket.cpp
+  net/adapters.cpp
+  net/udp_discovery.cpp
+  security/secure_store.cpp
   link/phone_link.cpp
   decode/h264_decoder.cpp
   render/preview_renderer.cpp
@@ -19,7 +22,7 @@ add_library(phonecam_platform STATIC
   output/camera_output.cpp)
 target_include_directories(phonecam_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(phonecam_platform PUBLIC phonecam_core phonecam_sender
-  ws2_32 d3d11 dxgi d2d1 dwrite mfplat mf mfuuid wmcodecdspuuid ole32 oleaut32 uuid)
+  ws2_32 iphlpapi crypt32 bcrypt phonecam_crypto_bcrypt d3d11 dxgi d2d1 dwrite mfplat mf mfuuid wmcodecdspuuid ole32 oleaut32 uuid)
 target_compile_definitions(phonecam_platform PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
   target_compile_options(phonecam_platform PRIVATE /W4 /permissive- /utf-8)

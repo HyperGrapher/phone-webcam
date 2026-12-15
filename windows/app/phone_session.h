@@ -6,8 +6,12 @@
 #include <windows.h>
 
 #include <atomic>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
+
+#include "../platform/link/phone_link.h"
 
 namespace phonecam {
 
@@ -22,18 +26,25 @@ class PhoneSession {
  public:
   ~PhoneSession() { stop(); }
   /// Starts a session. If one is already running, just shows its preview window.
-  void start(const std::string& host, unsigned short port, const SessionOptions& options);
+  /// on_connected runs on the link thread after each successful handshake.
+  void start(const LinkConfig& config, std::function<void(const LinkConnected&)> on_connected,
+             const SessionOptions& options);
   /// Shows (or brings forward) the preview window of the running session.
   void show_preview();
   void stop();
   bool running() const { return running_; }
 
+  /// Latest link state, refreshed about ten times a second. Safe from any thread.
+  LinkSnapshot status();
+
  private:
-  void run(std::string host, unsigned short port, SessionOptions options);
+  void run(LinkConfig config, std::function<void(const LinkConnected&)> on_connected, SessionOptions options);
 
   std::thread thread_;
   std::atomic<bool> running_{false};
   std::atomic<HWND> hwnd_{nullptr};
+  std::mutex status_mu_;
+  LinkSnapshot status_;
 };
 
 }  // namespace phonecam

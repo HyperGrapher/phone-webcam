@@ -1,9 +1,11 @@
 Developer tools.
 
-- `fake-phone/fake_phone.py` (M3): pretends to be the phone for PC development. Needs Python 3 and `ffmpeg` on PATH.
+- `fake-phone/fake_phone.py`: pretends to be a paired phone for PC development. Needs Python 3, `pip install cryptography`, and `ffmpeg` on PATH.
+  Pass the text of the PC's pairing QR code (any QR reader shows it):
 
-      python fake_phone.py            # 1280x720 @30, listens on TCP 47110
-      python fake_phone.py --size 1920x1080 --bitrate 6000 --no-audio
+      python fake_phone.py --qr "phonecam://pair?v=1&pc=...&k=..."
+      python fake_phone.py --qr "..." --size 1920x1080 --bitrate 6000 --no-audio
 
-  Then run `PhoneCam.exe --phone 127.0.0.1` (or tray menu, "Debug: show phone preview...") on the same PC.
+  It answers UDP discovery and runs the encrypted handshake, so the PC app finds it by itself on the same PC.
+  `python test_proto.py` and `python test_fake_phone.py` check it against `protocol/vectors` and over loopback.
 - register-filter scripts arrive in M4.

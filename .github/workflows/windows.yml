@@ -78,7 +78,7 @@ jobs:
           Copy-Item windows/build/filter-x86/Release/PhoneCamFilter.dll dist/PhoneCam/filter/x86/
           Copy-Item windows/filter/register.cmd, windows/filter/unregister.cmd dist/PhoneCam/
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, windows/filter/LICENSE-softcam dist/PhoneCam/
-          Copy-Item windows/tools/fake-phone/fake_phone.py dist/PhoneCam/
+          Copy-Item windows/tools/fake-phone/fake_phone.py, windows/tools/fake-phone/phonecam_proto.py dist/PhoneCam/
           Compress-Archive -Path dist/PhoneCam -DestinationPath PhoneCam-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:

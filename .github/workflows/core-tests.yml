@@ -11,7 +11,7 @@ jobs:
         cxx: [g++, clang++]
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build doctest-dev nlohmann-json3-dev libssl-dev python3-cryptography
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build doctest-dev nlohmann-json3-dev libssl-dev python3-cryptography ffmpeg
       - name: Vectors are up to date
         run: python3 protocol/tools/gen_vectors.py && git diff --exit-code protocol/vectors
       - name: Configure
@@ -23,3 +23,5 @@ jobs:
       - name: Test
         run: ctest --preset linux-core
         working-directory: windows
+      - name: Fake phone (Python protocol implementation and end-to-end test)
+        run: python3 windows/tools/fake-phone/test_proto.py && python3 windows/tools/fake-phone/test_fake_phone.py
