@@ -1,0 +1,127 @@
+package com.phonecam.engine
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+
+/**
+ * Foreground service that owns the stream (F11). It shows a persistent notification with a Stop action and
+ * holds a partial wake lock so the CPU keeps encoding with the screen off.
+ */
+class StreamService : Service() {
+    private var engine: StreamEngine? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                shutdown()
+                return START_NOT_STICKY
+            }
+            ACTION_START -> startStreaming()
+            else -> stopSelf()
+        }
+        return START_NOT_STICKY // a dead stream is not silently restarted with a stale config
+    }
+
+    private fun startStreaming() {
+        val config = PhoneCamEngine.pendingConfig
+        // The notification must go up within seconds of startForegroundService().
+        enterForeground(config?.mic == true)
+        if (config == null || engine != null) return
+        acquireWakeLock()
+        val e = StreamEngine(applicationContext) { status ->
+            PhoneCamEngine.publish(status)
+            if (status.state == EngineState.ERROR || status.state == EngineState.IDLE) shutdown()
+        }
+        engine = e
+        PhoneCamEngine.activeEngine = e
+        e.statsSink = { PhoneCamEngine.publish(it) }
+        try {
+            e.start(config, PhoneCamEngine.previewSurface)
+        } catch (_: Exception) {
+            // StreamEngine already reported the error through the status callback.
+        }
+    }
+
+    private fun enterForeground(mic: Boolean) {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "Streaming", NotificationManager.IMPORTANCE_LOW)
+                    .apply { description = "Shown while the camera or microphone is live" },
+            )
+        }
+        val notification = buildNotification(mic)
+        if (Build.VERSION.SDK_INT >= 29) {
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (mic && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            startForeground(NOTIFICATION_ID, notification, type)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun buildNotification(mic: Boolean): Notification {
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, StreamService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val open = packageManager.getLaunchIntentForPackage(packageName)?.let {
+            PendingIntent.getActivity(this, 2, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        }
+        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else @Suppress("DEPRECATION") Notification.Builder(this)
+        return b.setSmallIcon(R.drawable.ic_stat_phonecam)
+            .setContentTitle("PhoneCam is live")
+            .setContentText(if (mic) "Camera and microphone are on" else "Camera is on")
+            .setOngoing(true)
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .build()
+    }
+
+    private fun acquireWakeLock() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phonecam:stream").apply {
+            setReferenceCounted(false)
+            acquire(12 * 60 * 60 * 1000L) // safety net; released on stop
+        }
+    }
+
+    private fun shutdown() {
+        val e = engine
+        engine = null // before stop(): stop() reports IDLE, which calls back into shutdown()
+        PhoneCamEngine.activeEngine = null
+        e?.stop()
+        PhoneCamEngine.publish(null as StatsSnapshot?)
+        try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) { }
+        wakeLock = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (engine != null) shutdown()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_START = "com.phonecam.engine.START"
+        const val ACTION_STOP = "com.phonecam.engine.STOP"
+        private const val CHANNEL = "phonecam_stream"
+        private const val NOTIFICATION_ID = 1
+    }
+}

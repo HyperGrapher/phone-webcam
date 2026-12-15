@@ -18,14 +18,23 @@
   - `protocol/tools/debug_receiver.py`: PC-side check tool that connects, prints fps/Mbps and can dump `video.h264` / `audio.wav`.
   - 40 Android unit tests pass locally with the real Gradle task (I installed an Android SDK in my sandbox, so this milestone compiled locally too).
 
+- **Switch to plain Kotlin + Compose (in review, on `dev`):** `mobile/` (React Native + Expo) is gone; the app is now `android/` (Gradle Kotlin DSL, version catalog, AGP 9.5.3, Kotlin 2.4.21, Compose BOM 2026.12.00, Gradle 9.9.4).
+  - `android/engine` (library): the Kotlin files moved with `git mv`; the Expo module and view were replaced by `PhoneCamEngine` (`caps()`, `start()`, `stop()`, `setControl()`, `StateFlow`s for state and stats, preview-surface hook) and a real foreground `StreamService` (notification with Stop, `camera|microphone` type with an API 29 check, partial wake lock). The capture session is rebuilt when the preview surface appears or disappears.
+  - `android/app`: Compose + Material 3 dark theme, Navigation Compose, one ViewModel per screen: Home, Stream (preview in a `SurfaceView`, camera/quality pickers, mic switch, debug switch, permission explanations, stats), Settings (camera and encoder diagnostics with a Copy button).
+  - CI `android.yml`: JDK 17, Gradle cache, `./gradlew test lint`, then `assembleRelease` signed from the four secrets or `assembleDebug` without them; APK artifact on every run; GitHub Release on `v*` tags.
+  - Release APK is 1.2 MB unsigned (the Expo one was about 36 MB). 41 JVM tests pass; `lintRelease` and `assembleRelease` pass locally.
+  - Left for later milestones: QR Pair screen, Keystore + DataStore key storage (M5, no PC pairing UI exists yet); screen-dim, battery exemption request, camera controls (M9).
+
 ## Next
-- Confirm M2 CI is green; owner runs the M2 checks on the S7 Edge.
+- Owner installs the new APK and checks it; sends the diagnostics text (Settings, Copy) so we can see why 60 fps and 2160p are not offered.
 - M3: PC receive, decode, preview (`tools/fake-phone`, Winsock client, MF decode, D3D11 preview).
 
 ## Open questions
 - Windows CI pins no vcpkg baseline yet; add one if vcpkg updates break the build.
 - Not testable here and a likely source of device surprises: the S7 Edge encoder might reject an explicit Baseline profile (code retries without it), and 1080p60 / 4K30 are offered only if Camera2 and the encoder both report them.
-- Foreground service, battery exemption, dimming and adaptive bitrate are M9; for now keep the screen on and the app in the foreground during the 10-minute check.
+- Battery exemption, dimming and adaptive bitrate are M9. The foreground service now exists, so streaming continues when you leave the Stream screen; use the notification's Stop.
+- `targetSdk` is 36 while `compileSdk` is 37.1 (a dependency requires it): I did not opt in to Android 17 runtime behaviour changes that cannot be tested here.
+- Control JSON still uses the built-in `org.json`, not kotlinx-serialization, to keep behaviour identical and the dependency list short.
 
 ## Survey before the Kotlin + Compose switch (15 Dec 2026)
 The app reached **M2** (PR open, owner tested the APK on the S7 Edge: stream starts, 30 fps, about 3.3 Mbps, queue 0 ms, dropped 0, with the PC app running; modes listed were 1440p30, 1080p30 in 1920x1080 and 1440x1080, 720p30, 480p30; no 60 fps and no 2160p modes appeared, so the switch adds a diagnostics view to find out why).

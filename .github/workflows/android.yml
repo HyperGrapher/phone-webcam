@@ -2,35 +2,76 @@ name: android
 on:
   push:
     branches: [dev, master]
+    tags: ['v*']
+    paths: ['android/**', 'protocol/**', '.github/workflows/android.yml']
   pull_request:
+    paths: ['android/**', 'protocol/**', '.github/workflows/android.yml']
+
+permissions:
+  contents: read
+
 jobs:
-  apk:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # needed only to attach the APK to a release on v* tags
     defaults:
       run:
-        working-directory: mobile
+        working-directory: android
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: mobile/package-lock.json
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - run: npm ci
-      - run: npm run typecheck
-      - name: Prebuild native project
-        run: npx expo prebuild --platform android --no-install
-      - name: Kotlin protocol tests (shared vectors in protocol/vectors)
-        run: ./gradlew :phonecam-engine:testDebugUnitTest --no-daemon
-        working-directory: mobile/android
-      - name: Assemble release APK (Expo's default debug keystore, sideload only)
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode signing keystore (only when the secrets exist)
+        id: signing
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No signing secrets (fork PR or not configured yet): building a debug-signed APK instead."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Unit tests and lint (protocol vectors from ../protocol/vectors)
+        run: ./gradlew test lint --no-daemon
+
+      - name: Assemble signed release APK
+        if: steps.signing.outputs.signed == 'true'
         run: ./gradlew assembleRelease --no-daemon
-        working-directory: mobile/android
+
+      - name: Assemble debug APK (no signing secrets)
+        if: steps.signing.outputs.signed != 'true'
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Collect APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/out/PhoneCam-${GITHUB_REF_NAME//\//-}.apk"
+          else
+            cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/out/PhoneCam-debug-${GITHUB_REF_NAME//\//-}.apk"
+          fi
+          ls -la "$RUNNER_TEMP/out"
+          echo "APK_DIR=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
+
       - uses: actions/upload-artifact@v4
         with:
           name: PhoneCam-android-apk
-          path: mobile/android/app/build/outputs/apk/release/*.apk
+          path: ${{ env.APK_DIR }}/*.apk
+
+      - name: Attach the signed APK to a GitHub Release (v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signing.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$APK_DIR"/*.apk --title "PhoneCam $GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
