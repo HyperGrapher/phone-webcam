@@ -27,6 +27,7 @@ std::string settings_to_json(const Settings& s) {
   j["phone_name"] = s.phone_name;
   j["last_host"] = s.last_host;
   j["last_port"] = s.last_port;
+  j["audio_offset_ms"] = s.audio_offset_ms;
   return j.dump(2);
 }
 
@@ -46,6 +47,10 @@ std::optional<Settings> settings_from_json(std::string_view text) {
     if (j.contains("last_port") && j["last_port"].is_number_integer()) {
       const auto p = j["last_port"].get<long long>();
       if (p > 0 && p < 65536) s.last_port = static_cast<std::uint16_t>(p);
+    }
+    if (j.contains("audio_offset_ms") && j["audio_offset_ms"].is_number_integer()) {
+      const auto o = j["audio_offset_ms"].get<long long>();
+      if (o >= -200 && o <= 200) s.audio_offset_ms = static_cast<int>(o);
     }
     if (!s.pc_id) s.key_blob.clear();  // half a pairing is no pairing
     return s;
