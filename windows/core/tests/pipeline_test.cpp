@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include <array>
+
 #include "phonecam/core/au_queue.h"
 #include "phonecam/core/caps.h"
 #include "phonecam/core/clock_sync.h"
