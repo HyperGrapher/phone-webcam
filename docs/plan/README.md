@@ -11,5 +11,6 @@ These files are the build plan for Claude Code Web. Copy this folder into the ne
 | `decisions.md` | Decisions already made and why; do not reopen without the owner |
 | `milestones.md` | Ordered milestones with tasks, acceptance checks and manual tests |
 | `claude-code-initial-prompt.md` | The prompt for the first Claude Code Web session |
+| `claude-code-switch-to-kotlin.md` | The prompt to move an existing Expo/React Native phone app to plain Kotlin + Compose |
 
 Research behind these decisions: the "Phone as a Wi-Fi webcam and mic" review page (December 2026).
