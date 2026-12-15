@@ -113,8 +113,16 @@ void PhoneLink::handle_frame(const Frame& f, std::int64_t now, bool& want_keyfra
       break;
     }
     case FrameType::Audio: {
-      std::lock_guard<std::mutex> lk(mu_);
-      audio_rate_.add(now);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        audio_rate_.add(now);
+      }
+      if (audio_sink_ && f.body.size() >= 2) {
+        // s16 little-endian on the wire, and Windows runs on little-endian CPUs.
+        std::vector<std::int16_t> pcm(f.body.size() / 2);
+        std::memcpy(pcm.data(), f.body.data(), pcm.size() * 2);
+        audio_sink_(pcm.data(), pcm.size());
+      }
       break;
     }
     case FrameType::Control: {
@@ -181,6 +189,7 @@ bool PhoneLink::run_connection(const std::string& host, std::uint16_t port, cons
     video_rate_ = RateMeter();
     audio_rate_ = RateMeter();
   }
+  if (audio_reset_) audio_reset_();
   if (on_connected_) on_connected_(LinkConnected{host, port, channel.phone_id(), phone_name});
 
   auto send = [&](FrameType t, std::int64_t pts, ByteSpan body) {

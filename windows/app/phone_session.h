@@ -20,6 +20,7 @@ struct SessionOptions {
   int out_height = 720;
   float out_fps = 30.0f;
   bool show_preview = true;
+  int audio_offset_ms = 0;  // initial lip-sync correction
 };
 
 class PhoneSession {
@@ -37,6 +38,20 @@ class PhoneSession {
   /// Latest link state, refreshed about ten times a second. Safe from any thread.
   LinkSnapshot status();
 
+  /// What the microphone path is doing.
+  struct AudioStatus {
+    bool device_open = false;  // writing into the virtual cable
+    std::wstring problem;      // why not, when it is not open
+    double fill_ms = 0;
+    int target_ms = 0;
+    std::uint64_t underruns = 0;
+    std::uint64_t drops = 0;
+  };
+  AudioStatus audio_status();
+
+  /// Lip-sync correction in milliseconds (-200..200); positive delays the sound. Live.
+  void set_audio_offset(int ms) { audio_offset_ms_ = ms; }
+
  private:
   void run(LinkConfig config, std::function<void(const LinkConnected&)> on_connected, SessionOptions options);
 
@@ -45,6 +60,8 @@ class PhoneSession {
   std::atomic<HWND> hwnd_{nullptr};
   std::mutex status_mu_;
   LinkSnapshot status_;
+  AudioStatus audio_;
+  std::atomic<int> audio_offset_ms_{0};
 };
 
 }  // namespace phonecam

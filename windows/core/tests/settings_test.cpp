@@ -17,6 +17,7 @@ TEST_CASE("settings round trip") {
   s.phone_name = "Galaxy S7 edge";
   s.last_host = "192.168.1.50";
   s.last_port = 47112;
+  s.audio_offset_ms = -30;
 
   const auto back = settings_from_json(settings_to_json(s));
   REQUIRE(back.has_value());
@@ -27,6 +28,7 @@ TEST_CASE("settings round trip") {
   CHECK(back->phone_name == s.phone_name);
   CHECK(back->last_host == s.last_host);
   CHECK(back->last_port == 47112);
+  CHECK(back->audio_offset_ms == -30);
   CHECK(back->paired());
 }
 
@@ -39,11 +41,12 @@ TEST_CASE("settings are tolerant of damage") {
   CHECK(empty->last_port == 47110);
 
   // A key with no PC id, a bad port and wrong types never produce a half pairing.
-  const auto odd = settings_from_json(R"({"key_blob":"0102","last_port":99999,"pc_name":5,"phone_id":"xyz"})");
+  const auto odd = settings_from_json(R"({"key_blob":"0102","last_port":99999,"pc_name":5,"phone_id":"xyz","audio_offset_ms":9999})");
   REQUIRE(odd.has_value());
   CHECK_FALSE(odd->paired());
   CHECK(odd->key_blob.empty());
   CHECK(odd->last_port == 47110);
+  CHECK(odd->audio_offset_ms == 0);
   CHECK(odd->pc_name.empty());
   CHECK_FALSE(odd->phone_id.has_value());
 }

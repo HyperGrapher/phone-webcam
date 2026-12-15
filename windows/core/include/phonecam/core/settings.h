@@ -20,6 +20,7 @@ struct Settings {
   std::string phone_name;
   std::string last_host;  // last address the phone answered on
   std::uint16_t last_port = 47110;
+  int audio_offset_ms = 0;  // lip-sync correction, -200..200; positive delays the sound
 
   bool paired() const { return pc_id.has_value() && !key_blob.empty(); }
 };
