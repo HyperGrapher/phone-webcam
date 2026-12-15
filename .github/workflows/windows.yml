@@ -52,9 +52,15 @@ jobs:
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
 
           Get-ChildItem e2e | Format-Table Name, Length
-          $ns = (Get-Item e2e\nosource.png).Length
-          $lv = (Get-Item e2e\live.png).Length
-          if ($lv -le $ns * 2) { throw "live picture looks like the no-source picture ($lv vs $ns bytes)" }
+          function Sat($f) {
+            $o = ffmpeg -hide_banner -i $f -vf "signalstats,metadata=print:key=lavfi.signalstats.SATAVG" -f null - 2>&1 | Out-String
+            if ($o -match 'SATAVG=([0-9.]+)') { return [double]$Matches[1] } else { throw "no SATAVG for $f" }
+          }
+          $ns = Sat e2e\nosource.png
+          $lv = Sat e2e\live.png
+          "saturation: no source $ns, live $lv"
+          if ($ns -gt 40) { throw "no-source picture is unexpectedly colourful" }
+          if ($lv -lt 80) { throw "live picture does not show the test pattern" }
           if (-not (Test-Path e2e\live640.png)) { throw "no capture at 640x480" }
           regsvr32 /u /s $dll
       - uses: actions/upload-artifact@v4
