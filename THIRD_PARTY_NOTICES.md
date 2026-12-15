@@ -18,3 +18,10 @@ provided under the MIT licence, taken unchanged from softcam's copy.
 
 No code from GPL projects (OBS, akvirtualcamera, DroidCam) is, or may be, copied here.
 VB-CABLE is a separate product installed by the user; nothing of it is redistributed.
+
+## Project Nayuki QR Code generator library (MIT)
+
+`windows/third_party/qrcodegen/` is the C++ version of the
+[QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library) by Project Nayuki,
+taken unchanged. Copyright (c) Project Nayuki. MIT licence; the full permission notice is at the top of
+`qrcodegen.cpp` and `qrcodegen.hpp`. Used to draw the pairing QR code.

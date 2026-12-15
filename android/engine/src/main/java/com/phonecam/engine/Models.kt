@@ -10,8 +10,6 @@ data class StreamConfig(
     val mic: Boolean,
     val noiseSuppressor: Boolean = true,
     val echoCanceler: Boolean = false,
-    /** DEBUG ONLY (M2-M4): unencrypted, unauthenticated stream. Removed in M5. */
-    val debugPlaintext: Boolean = false,
     val port: Int = 47110,
 )
 

@@ -1,15 +1,23 @@
 package com.phonecam.engine
 
 import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.SystemClock
 import android.view.Surface
+import com.phonecam.engine.net.DiscoveryResponder
 import com.phonecam.engine.net.StreamServer
+import com.phonecam.engine.pairing.Pairing
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
 /** Owns capture, encode and network for one streaming run. Frames never cross the JS bridge (D8). */
-class StreamEngine(private val context: Context, private val onStatus: (EngineStatus) -> Unit) {
+class StreamEngine(
+    private val context: Context,
+    private val pairing: Pairing?,
+    private val onStatus: (EngineStatus) -> Unit,
+) {
     @Volatile var state = EngineState.IDLE
         private set
 
@@ -20,6 +28,8 @@ class StreamEngine(private val context: Context, private val onStatus: (EngineSt
     private var encoder: VideoEncoder? = null
     private var audio: AudioCapture? = null
     private var server: StreamServer? = null
+    private var discovery: DiscoveryResponder? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var statsThread: Thread? = null
     private var encoderSurface: Surface? = null
     private var includedPreview: Surface? = null
@@ -50,16 +60,17 @@ class StreamEngine(private val context: Context, private val onStatus: (EngineSt
                 includedPreview = preview
             }
 
-            if (cfg.debugPlaintext) {
-                // Until pairing exists (M5) the only way to receive the stream is the debug mode.
-                server = StreamServer(
-                    cfg.port,
-                    helloJson = { helloJson(cfg) },
-                    onClientChanged = { connected -> if (connected) encoder?.requestKeyframe() },
-                    onControl = { j -> if (j.optString("t") == "keyframe") encoder?.requestKeyframe() },
-                    onError = { fail(it) },
-                ).also { it.start() }
-            }
+            val pair = pairing ?: throw IllegalStateException("Not paired. Scan the QR code shown by PhoneCam on your PC first.")
+            val srv = StreamServer(
+                cfg.port, pair.key, pair.phoneId, pair.pcId,
+                helloJson = { helloJson(cfg) },
+                onClientChanged = { connected -> if (connected) encoder?.requestKeyframe() },
+                onControl = { j -> if (j.optString("t") == "keyframe") encoder?.requestKeyframe() },
+                onError = { fail(it) },
+            )
+            srv.start()
+            server = srv
+            startDiscovery(pair, srv.localPort)
 
             if (cfg.mic) {
                 audio = AudioCapture(
@@ -76,6 +87,20 @@ class StreamEngine(private val context: Context, private val onStatus: (EngineSt
         } catch (e: Exception) {
             fail(e.message ?: e.javaClass.simpleName)
             throw e
+        }
+    }
+
+    /** Answers the paired PC's discovery broadcasts. Needs the multicast lock: many phones drop broadcasts without it. */
+    private fun startDiscovery(pair: Pairing, tcpPort: Int) {
+        try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            multicastLock = wm?.createMulticastLock("phonecam:discovery")?.apply { setReferenceCounted(false); acquire() }
+        } catch (_: Exception) { /* discovery may still work; the PC can also connect by IP */ }
+        try {
+            discovery = DiscoveryResponder(pair.pcId, pair.phoneId, tcpPort, Build.MODEL ?: "Android phone")
+                .also { it.start() }
+        } catch (_: Exception) {
+            // Port 47111 in use or no network: not fatal, the PC falls back to the last address.
         }
     }
 
@@ -163,6 +188,10 @@ class StreamEngine(private val context: Context, private val onStatus: (EngineSt
         includedPreview = null // the preview Surface belongs to the UI; never released here
         try { server?.stop() } catch (_: Exception) { }
         server = null
+        try { discovery?.stop() } catch (_: Exception) { }
+        discovery = null
+        try { multicastLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) { }
+        multicastLock = null
         statsThread?.interrupt()
         statsThread = null
     }
@@ -170,7 +199,6 @@ class StreamEngine(private val context: Context, private val onStatus: (EngineSt
     private fun helloJson(cfg: StreamConfig): String = JSONObject()
         .put("t", "caps")
         .put("version", 1)
-        .put("debugPlaintext", true)
         .put("camera", cfg.cameraId)
         .put("width", cfg.width).put("height", cfg.height).put("fps", cfg.fps)
         .put("bitrate", cfg.bitrate)

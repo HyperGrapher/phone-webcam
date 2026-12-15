@@ -5,17 +5,32 @@
 #include <vector>
 
 #include "../common/clock.h"
+#include "../crypto/bcrypt_crypto.h"
 #include "../net/tcp_socket.h"
-#include "phonecam/core/frame.h"
-#include "phonecam/core/plain_frame.h"
+#include "../net/udp_discovery.h"
+#include "../security/secure_store.h"
+#include "phonecam/core/pairing.h"
+#include "phonecam/core/pc_channel.h"
 
 namespace phonecam {
+namespace {
+constexpr std::int64_t kSilenceLimitUs = 5'000'000;     // read nothing for this long: link is dead
+constexpr std::int64_t kHandshakeLimitUs = 3'000'000;
+constexpr int kLastHostTimeoutMs = 800;
+constexpr int kDiscoveryWaitMs = 500;
+}  // namespace
 
-void PhoneLink::start(const std::string& host, std::uint16_t port) {
+void PhoneLink::start(const LinkConfig& config, std::function<void(const LinkConnected&)> on_connected) {
   stop();
-  host_ = host;
-  port_ = port;
+  config_ = config;
+  on_connected_ = std::move(on_connected);
   stop_ = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = LinkState::Searching;
+    problem_ = LinkProblem::None;
+    host_in_use_ = config.manual_host.empty() ? config.last_host : config.manual_host;
+  }
   if (!event_) event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   thread_ = std::thread([this] { run(); });
 }
@@ -52,6 +67,8 @@ LinkSnapshot PhoneLink::snapshot() {
   std::lock_guard<std::mutex> lk(mu_);
   LinkSnapshot s;
   s.state = state_;
+  s.problem = problem_;
+  s.host = host_in_use_;
   s.caps = caps_;
   s.clock_ready = clock_.ready();
   s.clock_offset_us = clock_.offset_us();
@@ -62,6 +79,23 @@ LinkSnapshot PhoneLink::snapshot() {
   s.dropped_au = queue_.dropped();
   s.connects = connects_;
   return s;
+}
+
+void PhoneLink::set_state(LinkState s, const std::string& host) {
+  std::lock_guard<std::mutex> lk(mu_);
+  state_ = s;
+  if (!host.empty()) host_in_use_ = host;
+  if (s != LinkState::Connected) caps_.reset();
+}
+
+void PhoneLink::set_problem(LinkProblem p) {
+  std::lock_guard<std::mutex> lk(mu_);
+  problem_ = p;
+}
+
+bool PhoneLink::sleep_ms(int ms) {
+  for (int i = 0; i < ms / 50 && !stop_; ++i) Sleep(50);
+  return !stop_;
 }
 
 void PhoneLink::handle_frame(const Frame& f, std::int64_t now, bool& want_keyframe) {
@@ -104,63 +138,120 @@ void PhoneLink::handle_frame(const Frame& f, std::int64_t now, bool& want_keyfra
   }
 }
 
-void PhoneLink::run() {
+bool PhoneLink::run_connection(const std::string& host, std::uint16_t port, const std::string& phone_name) {
+  set_state(LinkState::Connecting, host);
+  TcpSocket sock;
+  if (!sock.connect(host, port, kLastHostTimeoutMs)) return false;
+
+  static const std::unique_ptr<ICrypto> crypto = make_bcrypt_crypto();
+  Nonce nonce{};
+  if (!random_bytes(nonce.data(), nonce.size())) return false;
+  PcChannel channel(*crypto, config_.key, config_.pc_id, nonce, config_.phone_id);
+
+  const Bytes hello = channel.hello();
+  if (!sock.send_all(hello.data(), hello.size())) return false;
+
   std::vector<std::uint8_t> buf(64 * 1024);
+  const std::int64_t started = steady_us();
+  while (!channel.established() && channel.error() == ChannelError::None) {
+    if (stop_ || steady_us() - started > kHandshakeLimitUs) return false;
+    const int n = sock.recv_some(buf.data(), buf.size(), 50);
+    if (n < 0) {  // closed before answering: the phone does not accept this PC
+      set_problem(LinkProblem::PhoneRefused);
+      return false;
+    }
+    if (n > 0) channel.push(ByteSpan(buf.data(), static_cast<std::size_t>(n)));
+  }
+  switch (channel.error()) {
+    case ChannelError::None: break;
+    case ChannelError::WrongKey: set_problem(LinkProblem::WrongKey); return false;
+    case ChannelError::UnexpectedPhone: set_problem(LinkProblem::OtherPhone); return false;
+    default: set_problem(LinkProblem::ProtocolError); return false;
+  }
+  const Bytes auth = channel.take_output();
+  if (!sock.send_all(auth.data(), auth.size())) return false;
+
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = LinkState::Connected;
+    problem_ = LinkProblem::None;
+    ++connects_;
+    clock_ = ClockSync();
+    queue_ = AuQueue(4);
+    video_rate_ = RateMeter();
+    audio_rate_ = RateMeter();
+  }
+  if (on_connected_) on_connected_(LinkConnected{host, port, channel.phone_id(), phone_name});
+
+  auto send = [&](FrameType t, std::int64_t pts, ByteSpan body) {
+    const auto wire = channel.seal(t, 0, pts, body);
+    return wire && sock.send_all(wire->data(), wire->size());
+  };
+  auto send_ctrl = [&](const std::string& json) {
+    return send(FrameType::Control, steady_us(), ByteSpan(reinterpret_cast<const std::uint8_t*>(json.data()), json.size()));
+  };
+
+  bool ok = send_ctrl(make_control("keyframe"));
+  std::int64_t last_ping = 0;
+  std::int64_t last_rx = steady_us();
+  while (ok && !stop_) {
+    std::int64_t now = steady_us();
+    if (now - last_rx > kSilenceLimitUs) break;  // phone went quiet (Wi-Fi drop, app killed)
+    if (now - last_ping >= 1'000'000) {
+      last_ping = now;
+      ok = send(FrameType::Ping, now, {});
+      if (!ok) break;
+    }
+    if (keyframe_requested_.exchange(false)) ok = send_ctrl(make_control("keyframe"));
+    const int n = sock.recv_some(buf.data(), buf.size(), 50);
+    if (n < 0) break;
+    if (n == 0) continue;
+    now = steady_us();
+    last_rx = now;
+    channel.push(ByteSpan(buf.data(), static_cast<std::size_t>(n)));
+    Frame f;
+    bool want_keyframe = false;
+    PcChannel::Status st;
+    while ((st = channel.next(f)) == PcChannel::Status::Frame) handle_frame(f, now, want_keyframe);
+    if (st == PcChannel::Status::Error) {
+      set_problem(LinkProblem::ProtocolError);
+      break;
+    }
+    if (want_keyframe) ok = send_ctrl(make_control("keyframe"));
+  }
+  // Be polite: tell the phone we are leaving (ignored if the socket is already dead).
+  send_ctrl(R"({"t":"bye"})");
+  sock.close();
+  return true;
+}
+
+void PhoneLink::run() {
+  const bool manual = !config_.manual_host.empty();
+  std::string last_host = config_.last_host;
   while (!stop_) {
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      state_ = LinkState::Connecting;
-    }
-    TcpSocket sock;
-    if (!sock.connect(host_, port_, 2000)) {
-      for (int i = 0; i < 10 && !stop_; ++i) Sleep(100);
-      continue;
-    }
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      state_ = LinkState::Connected;
-      ++connects_;
-      clock_ = ClockSync();
-      queue_ = AuQueue(4);
-      video_rate_ = RateMeter();
-      audio_rate_ = RateMeter();
-    }
-    PlainFrameReader reader;
-    PlainFrameWriter writer;
-    auto send_ctrl = [&](const std::string& json) {
-      const auto bytes = ByteSpan(reinterpret_cast<const std::uint8_t*>(json.data()), json.size());
-      auto wire = writer.seal(FrameType::Control, 0, steady_us(), bytes);
-      return wire && sock.send_all(wire->data(), wire->size());
-    };
-    bool ok = send_ctrl(make_control("keyframe"));
-    std::int64_t last_ping = 0;
-    while (ok && !stop_) {
-      std::int64_t now = steady_us();
-      if (now - last_ping >= 1'000'000) {
-        last_ping = now;
-        auto wire = writer.seal(FrameType::Ping, 0, now, {});
-        ok = wire && sock.send_all(wire->data(), wire->size());
-        if (!ok) break;
+    set_state(LinkState::Searching);
+    const std::int64_t cycle_start = steady_us();
+    bool connected = false;
+
+    if (manual) {
+      connected = run_connection(config_.manual_host, config_.port, {});
+    } else {
+      // 1. The address that worked last time.
+      if (!last_host.empty()) connected = run_connection(last_host, config_.port, {});
+      // 2. Ask the network. A reply only tells us where to knock; the handshake decides.
+      if (!connected && !stop_) {
+        set_state(LinkState::Searching);
+        if (auto hit = discover_phone(config_.pc_id, config_.phone_id, kDiscoveryWaitMs)) {
+          connected = run_connection(hit->host, hit->reply.port, hit->reply.name);
+          if (connected) last_host = hit->host;
+        }
       }
-      if (keyframe_requested_.exchange(false)) ok = send_ctrl(make_control("keyframe"));
-      const int n = sock.recv_some(buf.data(), buf.size(), 50);
-      if (n < 0) break;
-      if (n == 0) continue;
-      now = steady_us();
-      reader.push(ByteSpan(buf.data(), static_cast<std::size_t>(n)));
-      Frame f;
-      bool want_keyframe = false;
-      PlainFrameReader::Status st;
-      while ((st = reader.next(f)) == PlainFrameReader::Status::Frame) {
-        handle_frame(f, now, want_keyframe);
-      }
-      if (st == PlainFrameReader::Status::Error) break;
-      if (want_keyframe) ok = send_ctrl(make_control("keyframe"));
     }
-    // Be polite: tell the phone we are leaving (ignored if the socket is already dead).
-    send_ctrl(R"({"t":"bye"})");
-    sock.close();
-    for (int i = 0; i < 5 && !stop_; ++i) Sleep(100);
+    if (stop_) break;
+
+    // About one attempt per second. After a long session that just ended we retry at once.
+    const std::int64_t spent_ms = (steady_us() - cycle_start) / 1000;
+    if (spent_ms < 1000 && !sleep_ms(static_cast<int>(1000 - spent_ms))) break;
   }
 }
 

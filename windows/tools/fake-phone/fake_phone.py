@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Fake phone for developing the PC side without a phone (debug plaintext protocol).
+"""Fake phone for developing the PC side without a phone. Needs Python 3, `cryptography` and ffmpeg.
 
-    python3 fake_phone.py [--port 47110] [--size 1280x720] [--fps 30] [--bitrate 3000] [--no-audio]
+    python3 fake_phone.py --qr "phonecam://pair?v=1&pc=...&k=..." [--port 47110] [--size 1280x720]
+                          [--fps 30] [--bitrate 3000] [--no-audio] [--no-discovery]
+
+The pairing code is the text of the QR code shown by the PC app's "Pair phone..." window (use any QR
+reader on your own phone to copy it). The fake phone then behaves like a paired phone: it answers UDP
+discovery on 47111, checks the PC's id, runs the encrypted handshake and encrypts every frame.
 
 Listens on TCP like the phone app does, then streams an H.264 test pattern (testsrc2 with a
 burned-in clock in milliseconds) and a 1 kHz sine tone, encoded live by ffmpeg (must be on PATH).
-Speaks the plaintext framing in protocol/spec.md and answers ping with pong + clock.
+Answers ping with pong + clock.
 Because the end of an access unit is only known when the next one starts, video is sent about
 one frame (33 ms at 30 fps) later than a real phone would; the pts is still the time the
 access unit started arriving from the encoder.
 """
 import argparse
 import os
+import secrets
 import shutil
 import socket
 import struct
@@ -19,6 +25,9 @@ import subprocess
 import sys
 import threading
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import phonecam_proto as proto  # noqa: E402
 
 HDR = 12
 VIDEO, AUDIO, CONTROL, PING, PONG = 1, 2, 3, 4, 5
@@ -28,14 +37,10 @@ def now_us():
     return time.monotonic_ns() // 1000
 
 
-def encode(ftype, flags, seq, pts, body=b""):
-    return struct.pack("<IBBHQq", HDR + 8 + len(body), ftype, flags, 0, seq, pts) + body
-
-
 class Sender:
-    def __init__(self, sock):
+    def __init__(self, sock, writer):
         self.sock = sock
-        self.seq = 0
+        self.writer = writer
         self.lock = threading.Lock()
         self.alive = True
         self.bytes = 0
@@ -44,8 +49,7 @@ class Sender:
         with self.lock:
             if not self.alive:
                 return
-            data = encode(ftype, flags, self.seq, pts, body)
-            self.seq += 1
+            data = self.writer.seal(ftype, flags, pts, body)
             try:
                 self.sock.sendall(data)
                 self.bytes += len(data)
@@ -114,7 +118,11 @@ def fontfile():
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--qr", required=True, help="pairing code text from the PC's Pair phone window")
     ap.add_argument("--port", type=int, default=47110)
+    ap.add_argument("--discovery-port", type=int, default=47111)
+    ap.add_argument("--no-discovery", action="store_true")
+    ap.add_argument("--name", default="Fake phone")
     ap.add_argument("--size", default="1280x720")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--bitrate", type=int, default=3000, help="kbit/s")
@@ -122,6 +130,8 @@ def main():
     ap.add_argument("--seconds", type=int, default=0, help="stop after N seconds (0 = until disconnect)")
     args = ap.parse_args()
     w, h = (int(x) for x in args.size.split("x"))
+    pc_id, key = proto.parse_pairing_uri(args.qr)
+    phone_id = secrets.token_bytes(16)
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         sys.exit("ffmpeg not found on PATH")
@@ -131,18 +141,63 @@ def main():
     srv.bind(("0.0.0.0", args.port))
     srv.listen(1)
     print(f"fake phone listening on :{args.port}, {w}x{h}@{args.fps}", flush=True)
+    if not args.no_discovery:
+        threading.Thread(target=discovery_responder, daemon=True,
+                         args=(pc_id, phone_id, args.port, args.name, args.discovery_port)).start()
 
     while True:
         conn, addr = srv.accept()
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         print("client", addr, flush=True)
-        run_session(conn, ffmpeg, w, h, args)
+        session = handshake(conn, key, pc_id, phone_id)
+        if session is None:
+            conn.close()
+            continue
+        run_session(conn, session, ffmpeg, w, h, args)
         if args.seconds:
             return
 
 
-def run_session(conn, ffmpeg, w, h, args):
-    tx = Sender(conn)
+def discovery_responder(pc_id, phone_id, tcp_port, name, udp_port):
+    """Answers "PCAM?" + pc_id with "PCAM!" + phone_id + port + name, like the phone app."""
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    u.bind(("0.0.0.0", udp_port))
+    reply = b"PCAM!" + phone_id + struct.pack("<H", tcp_port) + name.encode()[:64]
+    while True:
+        data, addr = u.recvfrom(256)
+        if data == b"PCAM?" + pc_id:
+            u.sendto(reply, addr)
+
+
+def handshake(conn, key, pc_id, phone_id):
+    """Phone side of the handshake. Returns (writer, reader, leftover) or None for a refused peer."""
+    conn.settimeout(5)
+
+    def read_exact(n):
+        b = b""
+        while len(b) < n:
+            c = conn.recv(n - len(b))
+            if not c:
+                raise ConnectionError("closed")
+            b += c
+        return b
+
+    try:
+        phone_nonce = secrets.token_bytes(32)
+        ack, pc_nonce = proto.phone_hello_ack(key, phone_id, phone_nonce, read_exact(proto.HELLO_SIZE), pc_id)
+        conn.sendall(ack)
+        proto.check_auth(key, pc_nonce, phone_nonce, read_exact(proto.AUTH_SIZE))
+    except (ValueError, OSError) as e:
+        print("handshake refused:", e, flush=True)
+        return None
+    k = proto.derive(key, pc_nonce, phone_nonce)
+    return proto.Writer(*k["p2c"]), proto.Reader(*k["c2p"])
+
+
+def run_session(conn, session, ffmpeg, w, h, args):
+    writer, reader = session
+    tx = Sender(conn, writer)
     font = fontfile()
     ff = f"fontfile='{font}':" if font else ""
     vf = (f"drawtext={ff}text='%{{pts\\:hms}}':fontsize={h // 6}:fontcolor=white:box=1:"
@@ -160,7 +215,7 @@ def run_session(conn, ffmpeg, w, h, args):
             [ffmpeg, "-loglevel", "error", "-re", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000",
              "-ac", "1", "-f", "s16le", "-flush_packets", "1", "pipe:1"], stdout=subprocess.PIPE)
 
-    caps = ('{"t":"caps","version":1,"debugPlaintext":true,"camera":"fake","width":%d,"height":%d,'
+    caps = ('{"t":"caps","version":1,"camera":"fake","width":%d,"height":%d,'
             '"fps":%d,"bitrate":%d,"audio":%s}' % (
                 w, h, args.fps, args.bitrate * 1000,
                 'null' if args.no_audio else '{"rate":48000,"channels":1,"samples":480}'))
@@ -185,7 +240,6 @@ def run_session(conn, ffmpeg, w, h, args):
 
     deadline = time.time() + args.seconds if args.seconds else None
     conn.settimeout(0.5)
-    buf = bytearray()
     try:
         while tx.alive and (deadline is None or time.time() < deadline):
             try:
@@ -194,21 +248,17 @@ def run_session(conn, ffmpeg, w, h, args):
                 continue
             if not data:
                 break
-            buf += data
-            while len(buf) >= 4:
-                (length,) = struct.unpack_from("<I", buf)
-                if length < HDR + 8 or length > 1 << 22:
-                    raise ValueError("bad length from client")
-                if len(buf) < 4 + length:
+            reader.push(data)
+            while True:
+                frame = reader.next()
+                if frame is None:
                     break
-                ftype, flags, _res, seq, pts = struct.unpack_from("<BBHQq", buf, 4)
-                body = bytes(buf[4 + HDR + 8:4 + length])
-                del buf[:4 + length]
+                ftype, _flags, pts, body = frame
                 if ftype == PING:
                     tx.send(PONG, 0, pts, struct.pack("<q", now_us()))
                 elif ftype == CONTROL and b'"bye"' in body:
                     return
-    except (OSError, ValueError) as e:
+    except Exception as e:
         print("session ended:", e, flush=True)
     finally:
         tx.alive = False

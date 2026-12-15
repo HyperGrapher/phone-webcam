@@ -2,68 +2,12 @@ package com.phonecam.engine.net
 
 import com.phonecam.engine.protocol.FrameFlags
 import com.phonecam.engine.protocol.FrameType
-import com.phonecam.engine.protocol.Rng
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-
-class PlainFramingTest {
-    @Test
-    fun roundTripChunked() {
-        val frames = (0 until 5).map { i -> PlainFraming.encode(FrameType.VIDEO, i and 3, i.toLong(), -i.toLong(), ByteArray(i * 50) { it.toByte() })!! }
-        val all = frames.reduce { a, b -> a + b }
-        for (chunk in listOf(all.size, 1, 13)) {
-            val r = PlainFrameReader()
-            var n = 0
-            var off = 0
-            while (off < all.size) {
-                val c = minOf(chunk, all.size - off)
-                r.push(all, off, c)
-                off += c
-                while (true) {
-                    val f = r.next() ?: break
-                    assertEquals(n.toLong(), f.seq)
-                    assertEquals(-n.toLong(), f.ptsUs)
-                    assertEquals(n * 50, f.body.size)
-                    n++
-                }
-            }
-            assertEquals(5, n)
-            assertFalse(r.failed)
-        }
-    }
-
-    @Test
-    fun layoutMatchesSpec() {
-        val w = PlainFraming.encode(3, 0, 1, 2, byteArrayOf(9))!!
-        assertArrayEquals(byteArrayOf(21, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 9), w)
-    }
-
-    @Test
-    fun rejectsBadInput() {
-        fun fails(b: ByteArray) = PlainFrameReader().also { it.push(b); it.next() }.failed
-        assertTrue(fails(byteArrayOf(0, 0, 0, 0)))                                // too small
-        assertTrue(fails(byteArrayOf(0, 0, 0x50, 0)))                             // > 4 MiB
-        val good = PlainFraming.encode(1, 0, 0, 0, ByteArray(0))!!
-        assertTrue(fails(good.copyOf().also { it[4] = 9 }))                       // bad type
-        assertTrue(fails(good.copyOf().also { it[6] = 1 }))                       // reserved
-        assertTrue(fails(PlainFraming.encode(1, 0, 5, 0, ByteArray(0))!!))        // wrong first seq
-    }
-
-    @Test
-    fun garbageNeverCrashes() {
-        val rng = Rng(9)
-        repeat(300) {
-            val r = PlainFrameReader()
-            r.push(ByteArray(rng.below(500)) { rng.next().toByte() })
-            while (r.next() != null) { }
-        }
-    }
-}
 
 class OutQueueTest {
     private var now = 0L

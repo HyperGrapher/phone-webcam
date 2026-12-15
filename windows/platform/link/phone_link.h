@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// Connects to the phone (debug plaintext protocol), keeps reconnecting, and hands decoded-ready
-// access units to the render thread. All socket I/O happens on the link's own thread.
+// Finds the paired phone (last address, then UDP discovery), runs the encrypted handshake, keeps
+// reconnecting, and hands decoded-ready access units to the render thread. All socket I/O happens
+// on the link's own thread.
 #include <windows.h>
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -14,14 +16,43 @@
 #include "phonecam/core/caps.h"
 #include "phonecam/core/clock_sync.h"
 #include "phonecam/core/frame.h"
+#include "phonecam/core/handshake.h"
 #include "phonecam/core/stats.h"
 
 namespace phonecam {
 
-enum class LinkState { Connecting, Connected };
+enum class LinkState { Searching, Connecting, Connected };
+
+/// Why the last attempt failed, for the user. Cleared by a successful connection.
+enum class LinkProblem {
+  None,
+  WrongKey,         // the phone answered but does not share our key: pair again
+  PhoneRefused,     // the phone closed the connection during the handshake (paired with another PC?)
+  OtherPhone,       // a phone with a different id answered; this PC is paired with another phone
+  ProtocolError,    // garbage or failed authentication after the handshake
+};
+
+struct LinkConfig {
+  PairKey key{};
+  Id pc_id{};
+  std::optional<Id> phone_id;  // paired phone, once learned
+  std::string manual_host;     // non-empty: connect only here, no discovery
+  std::string last_host;       // tried first
+  std::uint16_t port = 47110;
+};
+
+/// Reported (on the link thread) after each successful handshake.
+struct LinkConnected {
+  std::string host;
+  std::uint16_t port = 0;
+  Id phone_id{};
+  std::string phone_name;  // from discovery, may be empty
+};
 
 struct LinkSnapshot {
-  LinkState state = LinkState::Connecting;
+  LinkState state = LinkState::Searching;
+  LinkProblem problem = LinkProblem::None;
+  std::string host;  // address in use or last tried
   std::optional<PhoneCaps> caps;
   bool clock_ready = false;
   std::int64_t clock_offset_us = 0;  // phone minus PC
@@ -38,7 +69,7 @@ class PhoneLink {
   PhoneLink() = default;
   ~PhoneLink() { stop(); }
 
-  void start(const std::string& host, std::uint16_t port);
+  void start(const LinkConfig& config, std::function<void(const LinkConnected&)> on_connected = {});
   void stop();
 
   /// Signalled when an access unit is queued.
@@ -52,10 +83,15 @@ class PhoneLink {
 
  private:
   void run();
+  /// One connection, from TCP connect to the end. Returns true if the handshake succeeded.
+  bool run_connection(const std::string& host, std::uint16_t port, const std::string& phone_name);
   void handle_frame(const Frame& f, std::int64_t now_us, bool& want_keyframe);
+  void set_state(LinkState s, const std::string& host = {});
+  void set_problem(LinkProblem p);
+  bool sleep_ms(int ms);  // false when stopping
 
-  std::string host_;
-  std::uint16_t port_ = 0;
+  LinkConfig config_;
+  std::function<void(const LinkConnected&)> on_connected_;
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> keyframe_requested_{false};
@@ -64,7 +100,9 @@ class PhoneLink {
   std::mutex mu_;  // guards everything below
   AuQueue queue_{4};
   ClockSync clock_;
-  LinkState state_ = LinkState::Connecting;
+  LinkState state_ = LinkState::Searching;
+  LinkProblem problem_ = LinkProblem::None;
+  std::string host_in_use_;
   std::optional<PhoneCaps> caps_;
   RateMeter video_rate_;
   RateMeter audio_rate_;

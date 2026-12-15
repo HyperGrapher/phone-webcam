@@ -5,4 +5,5 @@ import com.phonecam.engine.PhoneCamEngine
 
 class HomeViewModel : ViewModel() {
     val status = PhoneCamEngine.state
+    val pairing = PhoneCamEngine.pairingState
 }

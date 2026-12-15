@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT
+#include "pair_window.h"
+
+#include <dwmapi.h>
+
+#include <algorithm>
+#include <vector>
+
+#include "qrcodegen.hpp"
+
+namespace phonecam {
+namespace {
+
+constexpr wchar_t kClass[] = L"PhoneCamPairWindow";
+constexpr UINT_PTR kTimer = 1;
+
+struct State {
+  HWND hwnd = nullptr;
+  std::vector<std::vector<bool>> modules;
+  PairStatusFn status;
+  std::wstring last_status;
+} g;
+
+void draw(HDC dc, const RECT& client) {
+  HBRUSH bg = CreateSolidBrush(RGB(0x15, 0x17, 0x1a));
+  FillRect(dc, &client, bg);
+  DeleteObject(bg);
+
+  SetBkMode(dc, TRANSPARENT);
+  HFONT title = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+  HFONT body = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+  HGDIOBJ old = SelectObject(dc, title);
+  SetTextColor(dc, RGB(0x7e, 0xe0, 0xa8));
+  RECT r{20, 14, client.right - 20, 48};
+  DrawTextW(dc, L"Pair your phone", -1, &r, DT_LEFT | DT_SINGLELINE);
+
+  SelectObject(dc, body);
+  SetTextColor(dc, RGB(0xe8, 0xea, 0xed));
+  r = {20, 54, client.right - 20, 110};
+  DrawTextW(dc, L"On the phone: open PhoneCam, tap Pair with PC, and scan this code. Then tap Start streaming. Both must be on the same Wi-Fi.", -1, &r, DT_LEFT | DT_WORDBREAK);
+
+  // QR: white square with a quiet zone of 4 modules, as the QR standard asks.
+  const int n = static_cast<int>(g.modules.size());
+  const int quiet = 4;
+  const int avail = (std::min)(client.right - 40, client.bottom - 230);
+  const int cell = (std::max)(2, avail / (n + 2 * quiet));
+  const int side = cell * (n + 2 * quiet);
+  const int x0 = (client.right - side) / 2, y0 = 118;
+  RECT white{x0, y0, x0 + side, y0 + side};
+  HBRUSH w = CreateSolidBrush(RGB(255, 255, 255));
+  FillRect(dc, &white, w);
+  DeleteObject(w);
+  HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
+  for (int y = 0; y < n; ++y) {
+    for (int x = 0; x < n; ++x) {
+      if (!g.modules[static_cast<std::size_t>(y)][static_cast<std::size_t>(x)]) continue;
+      RECT m{x0 + (x + quiet) * cell, y0 + (y + quiet) * cell, x0 + (x + quiet + 1) * cell, y0 + (y + quiet + 1) * cell};
+      FillRect(dc, &m, black);
+    }
+  }
+  DeleteObject(black);
+
+  SetTextColor(dc, RGB(0x9a, 0xa0, 0xa6));
+  r = {20, y0 + side + 14, client.right - 20, client.bottom - 10};
+  DrawTextW(dc, g.last_status.c_str(), -1, &r, DT_LEFT | DT_WORDBREAK);
+
+  SelectObject(dc, old);
+  DeleteObject(title);
+  DeleteObject(body);
+}
+
+LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_TIMER:
+      if (wp == kTimer && g.status) {
+        const std::wstring s = g.status();
+        if (s != g.last_status) {
+          g.last_status = s;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      }
+      return 0;
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC dc = BeginPaint(hwnd, &ps);
+      RECT c;
+      GetClientRect(hwnd, &c);
+      // Double buffer: no flicker when the status line changes.
+      HDC mem = CreateCompatibleDC(dc);
+      HBITMAP bmp = CreateCompatibleBitmap(dc, c.right, c.bottom);
+      HGDIOBJ old = SelectObject(mem, bmp);
+      draw(mem, c);
+      BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
+      SelectObject(mem, old);
+      DeleteObject(bmp);
+      DeleteDC(mem);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_CLOSE:
+      DestroyWindow(hwnd);
+      return 0;
+    case WM_DESTROY:
+      KillTimer(hwnd, kTimer);
+      g.hwnd = nullptr;
+      g.status = nullptr;
+      return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+void show_pair_window(HWND owner, const std::string& uri, PairStatusFn status) {
+  qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(uri.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+  g.modules.assign(static_cast<std::size_t>(qr.getSize()), std::vector<bool>(static_cast<std::size_t>(qr.getSize())));
+  for (int y = 0; y < qr.getSize(); ++y)
+    for (int x = 0; x < qr.getSize(); ++x) g.modules[static_cast<std::size_t>(y)][static_cast<std::size_t>(x)] = qr.getModule(x, y);
+  g.status = std::move(status);
+  g.last_status = g.status ? g.status() : L"";
+
+  if (g.hwnd) {
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+    ShowWindow(g.hwnd, SW_SHOWNORMAL);
+    SetForegroundWindow(g.hwnd);
+    return;
+  }
+  HINSTANCE inst = GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = Proc;
+  wc.hInstance = inst;
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.lpszClassName = kClass;
+  RegisterClassW(&wc);
+  g.hwnd = CreateWindowExW(0, kClass, L"PhoneCam - pair phone", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                           CW_USEDEFAULT, CW_USEDEFAULT, 520, 720, owner, nullptr, inst, nullptr);
+  if (!g.hwnd) return;
+  BOOL dark = TRUE;
+  if (FAILED(DwmSetWindowAttribute(g.hwnd, 20, &dark, sizeof(dark)))) DwmSetWindowAttribute(g.hwnd, 19, &dark, sizeof(dark));
+  SetTimer(g.hwnd, kTimer, 500, nullptr);
+  ShowWindow(g.hwnd, SW_SHOWNORMAL);
+  SetForegroundWindow(g.hwnd);
+}
+
+void close_pair_window() {
+  if (g.hwnd) DestroyWindow(g.hwnd);
+}
+
+}  // namespace phonecam

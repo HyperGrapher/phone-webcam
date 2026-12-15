@@ -34,7 +34,7 @@
   - `windows/tools/fake-phone/fake_phone.py`: a fake phone for developing without the real one (needs `ffmpeg`): 1280x720 test pattern with a burned-in millisecond clock plus a 1 kHz tone, over the plaintext protocol. Checked here against `debug_receiver.py` (30 fps, keyframes every 2 s, decodes in ffprobe, picture checked by eye).
   - Not run anywhere but CI's compiler: every Windows file compiled with MinGW syntax checks here and with MSVC in CI; no Windows machine was available to run the preview.
 
-- **M4 (in review):** PhoneCam virtual camera.
+- **M4 (merged; owner tested on an online camera test site):** PhoneCam virtual camera. (Windows camera privacy setting must be on, and Chrome restarted once.)
   - `windows/filter`: fork of tshino/softcam (commit a483180, licence kept in `LICENSE-softcam`) plus Microsoft's DirectShow base classes unchanged. New CLSID and name "PhoneCam", shared objects `PhoneCam/...`. Standalone CMake project, built for x64 and x86 without vcpkg, static CRT.
   - Changes from softcam: the camera exists without the tray app and then shows a built-in "PHONECAM / NO SOURCE" picture (also after 1 s without frames); preferred format comes from shared memory (default 1280x720 @30), a few standard sizes are offered and the filter scales with letterboxing if an app picks another one; a new frame is delivered as soon as it arrives and repeated if late; open security descriptor on the shared objects for sandboxed hosts; the filter releases the shared memory when the sender closes or dies; no sender DLL exports.
   - `windows/core` (Linux-tested, 46 cases): `compose_dib` (flip, pad, letterbox) and `render_no_source` (5x7 bitmap font, no GDI).
@@ -43,14 +43,26 @@
   - **CI now tests the camera for real** on `windows-latest`: it registers the x64 filter, checks DirectShow lists "PhoneCam", captures with ffmpeg through DirectShow with no sender (no-source picture), with the test sender (colour bars, right way up) and at 640x480 (scaled). The pictures are in the `virtual-camera-e2e` artifact.
   - Not tested anywhere: the phone to camera path in the app (GPU converter and output), and any real application (Zoom, Meet in Chrome, Discord, OBS), x86 loading.
 
+- **M5 (in review):** pairing, discovery, encryption. The debug plaintext mode is gone everywhere.
+  - Protocol (`protocol/spec.md`, `protocol/vectors/pairing.json`): QR text `phonecam://pair?v=1&pc&k&n&h`, UDP discovery on 47111 (`PCAM?` + pc_id, `PCAM!` + phone_id + port + name), one PC at a time with the newest authenticated connection replacing the old one, 5 s liveness both ways.
+  - Phone (`android/engine`, 47 JVM tests): `PairingQr` parser, `PairingStore` (pairing key wrapped by an Android Keystore AES-GCM key; the blob lives in private SharedPreferences, which avoids a DataStore dependency), `DiscoveryResponder` (answers only the paired PC; holds a Wi-Fi multicast lock), `StreamServer` rewritten (per-connection thread, PhoneHandshake with the paired pc_id, encrypted frames, idle timeout, replace-on-reconnect; tested with a Kotlin PC client over real loopback sockets: wrong key, wrong PC, tampering, silence, replacement). Not paired = the stream refuses to start. UI: Pair screen (zxing QR scanner plus a paste field), pairing status on Home, "Forget pairing" in Settings, debug switch removed.
+  - PC core (`windows/core`, Linux-tested, 51 cases): base64url/percent/hex, pairing URI and discovery packets (vectors shared with Kotlin), `Settings` JSON model, and `PcChannel`, the socket-free PC side of a connection (handshake and frames, byte-split and leftover handling, wrong key / wrong phone / tampering). Plain framing deleted.
+  - PC platform (compiled and, for the shared parts, tested by Windows CI): DPAPI + `BCryptGenRandom`, adapter enumeration for the QR and per-subnet broadcasts, UDP discovery client, `PhoneLink` rewritten (last address first with 0.8 s timeout, then discovery, about one attempt a second, ping every second, 5 s silence limit, reasons for failure).
+  - PC app: first run shows no connection until "Pair phone..." (draws the QR with nayuki qrcodegen, MIT, vendored; status line updates when the phone connects). Settings in `%APPDATA%\PhoneCam\settings.json` (key only as a DPAPI blob). When paired, PhoneCam starts searching at launch with the preview hidden. Tray menu: status line, Pair phone / Pair a new phone, Forget pairing, Show phone preview, Connect by IP address (manual fallback), Search automatically, Quit; the tray tooltip shows the status.
+  - `fake_phone.py` now speaks the encrypted protocol and answers discovery (`--qr` takes the pairing text); `phonecam_proto.py` checked against all vectors; end-to-end Python test over loopback runs in CI.
+  - Not tested anywhere: the Windows app on a real PC (pair window drawing, tray, DPAPI file), discovery on a real LAN, the S7 Edge pairing UI, Wi-Fi off/on timing.
+
+- **Releases (in PR 7):** `release.yml` replaces the separate PR/dev triggers of `android.yml` and `windows.yml` (now reusable workflows). A pull request to master publishes a pre-release `dev-pr-N` (replaced on every push, deleted when the PR closes); a push to master publishes `v<VERSION>.<n>` (`VERSION` file holds `0.0`; bump it to start a new 0.x line). Assets: a bare `.apk` and one Windows zip (the Actions artifact holds plain files, so nothing is a zip inside a zip). Without signing secrets the APK is debug-signed and the release notes say so.
+
 ## Next
-- Owner runs the M4 checks (PR description). Then M5 (pairing, discovery, encryption).
+- Owner runs the M5 checks (PR description). Then M6 (phone microphone to the PhoneMic virtual output).
 
 ## Open questions
 - M3 on the S7 Edge: at 1440x1080 the preview showed 17 fps while 30 fps arrived (delay avg 39 ms, max 111 ms). Only the newest decoded picture of a batch is shown, so this may be batching; unmeasured: decode and render time. Worth adding timings to the overlay if it shows up in the camera path too.
 - Windows CI pins no vcpkg baseline yet; add one if vcpkg updates break the build.
 - 60 fps and 2160p: the owner's diagnostics show the S7 Edge camera exposes no AE range above 30 and no 3840x2160 size, so it is correct that they are not offered; closed.
 - Not testable here and a likely source of device surprises: the S7 Edge encoder might reject an explicit Baseline profile (code retries without it), and 1080p60 / 4K30 are offered only if Camera2 and the encoder both report them.
+- The phone only listens (and answers discovery) while its stream is running, so after both restart the user still taps Start streaming on the phone; the PC then connects by itself. Starting the listener without the camera (so the PC can wake it) would be a later improvement; decide with the owner.
 - Battery exemption, dimming and adaptive bitrate are M9. The foreground service now exists, so streaming continues when you leave the Stream screen; use the notification's Stop.
 - `targetSdk` is 36 while `compileSdk` is 37.1 (a dependency requires it): I did not opt in to Android 17 runtime behaviour changes that cannot be tested here.
 - Control JSON still uses the built-in `org.json`, not kotlinx-serialization, to keep behaviour identical and the dependency list short.

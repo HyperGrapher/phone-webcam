@@ -1,52 +1,75 @@
 package com.phonecam.engine.net
 
+import com.phonecam.engine.protocol.FrameReader
 import com.phonecam.engine.protocol.FrameType
+import com.phonecam.engine.protocol.FrameWriter
+import com.phonecam.engine.protocol.HandshakeSizes
+import com.phonecam.engine.protocol.PhoneHandshake
 import org.json.JSONObject
+import java.io.EOFException
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * TCP server (decision D9): the phone listens, the PC connects. One client at a time.
+ * TCP server (decision D9): the phone listens, the PC connects. The handshake authenticates both sides
+ * with the pairing key; everything after it is AES-256-GCM framed.
  *
- * M2 only speaks the DEBUG plaintext framing ([PlainFraming]); the encrypted handshake arrives in M5.
- * Frames are numbered by the writer thread, so queue drops never leave gaps in the sequence.
+ * Only the paired PC ([expectedPcId]) gets in. A newly authenticated client replaces the current one, so
+ * a half-dead old connection can never lock the PC out after Wi-Fi comes back. A client that says nothing
+ * for [idleTimeoutMs] is dropped: the PC pings every second.
+ *
+ * Frames are numbered by each client's writer thread, so queue drops never leave gaps in the sequence.
  */
 class StreamServer(
     private val port: Int,
+    private val pairKey: ByteArray,
+    private val phoneId: ByteArray,
+    private val expectedPcId: ByteArray,
     private val helloJson: () -> String,
     private val onClientChanged: (connected: Boolean) -> Unit,
     private val onControl: (JSONObject) -> Unit,
     private val onError: (String) -> Unit,
+    private val idleTimeoutMs: Int = 5000,
+    /** Phone clock in microseconds, the same clock as the video pts. Injected so JVM tests can run. */
+    private val clockUs: () -> Long = { android.os.SystemClock.elapsedRealtimeNanos() / 1000 },
 ) {
     private var server: ServerSocket? = null
     private var acceptThread: Thread? = null
+    private val lock = Any()
     @Volatile private var client: Client? = null
     @Volatile private var stopped = false
+    private val random = SecureRandom()
 
     val bytesSent = AtomicLong()
     val connected: Boolean get() = client != null
     val droppedVideo: Long get() = client?.queue?.droppedVideo ?: 0
     val queuedMs: Long get() = client?.queue?.queuedMs() ?: 0
+    val localPort: Int get() = server?.localPort ?: -1
 
     fun start() {
         val s = ServerSocket()
         s.reuseAddress = true
         s.bind(InetSocketAddress(port))
         server = s
-        acceptThread = Thread({ acceptLoop(s) }, "phonecam-accept").also { it.start() }
+        acceptThread = Thread({ acceptLoop(s) }, "phonecam-accept").also { it.isDaemon = true; it.start() }
     }
 
     private fun acceptLoop(s: ServerSocket) {
         while (!stopped) {
-            val sock = try { s.accept() } catch (e: IOException) { if (!stopped) onError("Accept failed: ${e.message}"); return }
-            if (client != null) { // one PC at a time
-                try { sock.close() } catch (_: IOException) { }
-                continue
+            val sock = try {
+                s.accept()
+            } catch (e: IOException) {
+                if (!stopped) onError("Accept failed: ${e.message}")
+                return
             }
-            Client(sock).also { client = it }.run()
+            // One thread per connection: a stalled handshake must not block a legitimate PC.
+            Thread({ Client(sock).run() }, "phonecam-client").also { it.isDaemon = true; it.start() }
         }
     }
 
@@ -65,64 +88,60 @@ class StreamServer(
 
     private inner class Client(val sock: Socket) {
         val queue = OutQueue()
-        private var seq = 0L
 
         fun run() {
+            var current = false
             try {
                 sock.tcpNoDelay = true
+                sock.soTimeout = idleTimeoutMs
+                val input = sock.getInputStream()
+                val keys = handshake(input) ?: return
+                val writer = FrameWriter(keys.send(false))
+                val reader = FrameReader(keys.recv(false))
+
+                // Newest authenticated PC wins; the old connection is closed (its own thread cleans up).
+                val old: Client?
+                synchronized(lock) {
+                    if (stopped) return
+                    old = client
+                    client = this
+                    current = true
+                }
+                old?.close()
                 onClientChanged(true)
-                // Hello first, then the media; keyframe request is made by the engine on connect.
+
+                // caps first, then media. The keyframe request is made by the engine on connect.
                 queue.offer(FrameType.CONTROL, 0, 0, helloJson().toByteArray(Charsets.UTF_8))
-                val reader = Thread({ readLoop() }, "phonecam-read").also { it.start() }
-                writeLoop()
-                reader.join(500)
-            } catch (e: IOException) {
-                // client went away; normal
+                Thread({ writeLoop(writer) }, "phonecam-write").also { it.isDaemon = true; it.start() }
+                readLoop(input, reader)
+            } catch (_: IOException) {
+                // the PC went away or fell silent; normal
             } finally {
                 close()
-                client = null
-                onClientChanged(false)
+                val wasCurrent = synchronized(lock) { (client === this && current).also { if (it) client = null } }
+                if (wasCurrent) onClientChanged(false)
             }
         }
 
-        private fun writeLoop() {
-            val out = sock.getOutputStream()
-            while (true) {
-                val item = queue.take() ?: return
-                val wire = PlainFraming.encode(item.type, item.flags, seq, item.ptsUs, item.body) ?: continue
-                seq++
-                out.write(wire)
-                bytesSent.addAndGet(wire.size.toLong())
-            }
+        /** Returns the session keys, or null when the peer is not our PC (the socket is then closed by the caller). */
+        private fun handshake(input: InputStream): com.phonecam.engine.protocol.SessionKeys? {
+            val nonce = ByteArray(HandshakeSizes.NONCE).also { random.nextBytes(it) }
+            val hs = PhoneHandshake(pairKey, phoneId, nonce, expectedPcId)
+            val ack = hs.onHello(readExactly(input, HandshakeSizes.HELLO))
+            if (ack.error != null) return null
+            sock.getOutputStream().apply { write(ack.output!!); flush() }
+            if (hs.onAuth(readExactly(input, HandshakeSizes.AUTH)).error != null) return null
+            return hs.keys
         }
 
-        private fun readLoop() {
-            val reader = PlainFrameReader()
-            val buf = ByteArray(4096)
+        private fun writeLoop(writer: FrameWriter) {
             try {
-                val input = sock.getInputStream()
+                val out = sock.getOutputStream()
                 while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    reader.push(buf, 0, n)
-                    while (true) {
-                        val f = reader.next() ?: break
-                        when (f.type) {
-                            FrameType.PING -> {
-                                // pts echoes the PC's ping; the body carries the phone clock (same clock as
-                                // the video pts) so the PC can estimate the offset.
-                                val now = android.os.SystemClock.elapsedRealtimeNanos() / 1000
-                                val body = ByteArray(8) { (now shr (8 * it)).toByte() }
-                                queue.offer(FrameType.PONG, 0, f.ptsUs, body)
-                            }
-                            FrameType.CONTROL -> try {
-                                val j = JSONObject(String(f.body, Charsets.UTF_8))
-                                if (j.optString("t") == "bye") { close(); return }
-                                onControl(j)
-                            } catch (_: org.json.JSONException) { /* ignore malformed control */ }
-                        }
-                    }
-                    if (reader.failed) break
+                    val item = queue.take() ?: return
+                    val wire = writer.seal(item.type, item.flags, item.ptsUs, item.body) ?: continue
+                    out.write(wire)
+                    bytesSent.addAndGet(wire.size.toLong())
                 }
             } catch (_: IOException) {
             } finally {
@@ -130,9 +149,50 @@ class StreamServer(
             }
         }
 
+        private fun readLoop(input: InputStream, reader: FrameReader) {
+            val buf = ByteArray(4096)
+            while (true) {
+                val n = try {
+                    input.read(buf)
+                } catch (_: SocketTimeoutException) {
+                    return // no ping for idleTimeoutMs: the link is dead
+                }
+                if (n < 0) return
+                reader.push(buf, 0, n)
+                while (true) {
+                    val f = reader.next() ?: break
+                    when (f.type) {
+                        FrameType.PING -> {
+                            // pts echoes the PC's ping; the body carries the phone clock so the PC can
+                            // estimate the offset.
+                            val now = clockUs()
+                            queue.offer(FrameType.PONG, 0, f.ptsUs, ByteArray(8) { (now shr (8 * it)).toByte() })
+                        }
+                        FrameType.CONTROL -> try {
+                            val j = JSONObject(String(f.body, Charsets.UTF_8))
+                            if (j.optString("t") == "bye") return
+                            onControl(j)
+                        } catch (_: org.json.JSONException) { /* ignore malformed control */ }
+                    }
+                }
+                if (reader.error != null) return // failed authentication or sequence: drop the connection
+            }
+        }
+
         fun close() {
             queue.close()
             try { sock.close() } catch (_: IOException) { }
         }
+    }
+
+    private fun readExactly(input: InputStream, n: Int): ByteArray {
+        val b = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val r = input.read(b, off, n - off)
+            if (r < 0) throw EOFException()
+            off += r
+        }
+        return b
     }
 }

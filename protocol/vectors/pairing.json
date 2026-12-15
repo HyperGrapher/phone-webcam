@@ -1,0 +1,47 @@
+{
+  "pc_id": "10171e252c333a41484f565d646b7279",
+  "key": "40474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b1219",
+  "uris": [
+    {
+      "name": "Office PC",
+      "ips": [
+        "192.168.1.20"
+      ],
+      "uri": "phonecam://pair?v=1&pc=EBceJSwzOkFIT1ZdZGtyeQ&k=QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhk&n=Office%20PC&h=192.168.1.20"
+    },
+    {
+      "name": "B\u00fcro-PC & Co / 1",
+      "ips": [
+        "192.168.1.20",
+        "10.0.0.5"
+      ],
+      "uri": "phonecam://pair?v=1&pc=EBceJSwzOkFIT1ZdZGtyeQ&k=QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhk&n=B%C3%BCro-PC%20%26%20Co%20%2F%201&h=192.168.1.20,10.0.0.5"
+    },
+    {
+      "name": "",
+      "ips": [],
+      "uri": "phonecam://pair?v=1&pc=EBceJSwzOkFIT1ZdZGtyeQ&k=QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhk&n=&h="
+    }
+  ],
+  "bad_uris": [
+    "http://pair?v=1&pc=EBceJSwzOkFIT1ZdZGtyeQ&k=QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhk",
+    "phonecam://pair?v=2&pc=EBceJSwzOkFIT1ZdZGtyeQ&k=QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhk",
+    "phonecam://pair?v=1&pc=EBceJSwzOkFIT1ZdZGty&k=QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhk",
+    "phonecam://pair?v=1&pc=EBceJSwzOkFIT1ZdZGtyeQ&k=QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEg",
+    "phonecam://pair?v=1&pc=EBceJSwzOkFIT1ZdZGtyeQ",
+    "phonecam://pair?v=1&pc=***&k=QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhk",
+    ""
+  ],
+  "discovery": {
+    "query": "5043414d3f10171e252c333a41484f565d646b7279",
+    "phone_id": "80878e959ca3aab1b8bfc6cdd4dbe2e9",
+    "phone_port": 47110,
+    "phone_name": "Galaxy S7 edge \u00e9",
+    "reply": "5043414d2180878e959ca3aab1b8bfc6cdd4dbe2e906b847616c617879205337206564676520c3a9",
+    "bad_replies": [
+      "5043414d2180878e959ca3aab1b8bf",
+      "585858582180878e959ca3aab1b8bfc6cdd4dbe2e90000",
+      "5043414d2180878e959ca3aab1b8bfc6cdd4dbe2e900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    ]
+  }
+}

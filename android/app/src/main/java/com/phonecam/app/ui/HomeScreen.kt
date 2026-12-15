@@ -18,8 +18,9 @@ import androidx.compose.ui.unit.sp
 import com.phonecam.engine.EngineState
 
 @Composable
-fun HomeScreen(onStream: () -> Unit, onSettings: () -> Unit, vm: HomeViewModel = viewModel()) {
+fun HomeScreen(onStream: () -> Unit, onSettings: () -> Unit, onPair: () -> Unit, vm: HomeViewModel = viewModel()) {
     val status by vm.status.collectAsStateWithLifecycle()
+    val pairing by vm.pairing.collectAsStateWithLifecycle()
     Page("PhoneCam") {
         Column(
             Modifier.fillMaxSize().padding(24.dp),
@@ -37,7 +38,17 @@ fun HomeScreen(onStream: () -> Unit, onSettings: () -> Unit, vm: HomeViewModel =
                 },
                 color = if (status.state == EngineState.ERROR) Palette.Danger else Palette.Muted,
             )
-            Button(onClick = onStream) { Text("Open camera") }
+            Text(
+                pairing?.let { "Paired with ${it.pcName.ifBlank { "your PC" }}" } ?: "Not paired yet",
+                color = if (pairing != null) Palette.Accent else Palette.Muted,
+            )
+            if (pairing == null) {
+                Button(onClick = onPair) { Text("Pair with PC") }
+                OutlinedButton(onClick = onStream) { Text("Open camera") }
+            } else {
+                Button(onClick = onStream) { Text("Open camera") }
+                OutlinedButton(onClick = onPair) { Text("Pair with another PC") }
+            }
             OutlinedButton(onClick = onSettings) { Text("Settings and diagnostics") }
         }
     }

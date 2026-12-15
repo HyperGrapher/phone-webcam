@@ -1,5 +1,7 @@
-add_executable(PhoneCam WIN32 main.cpp phone_session.cpp app.rc)
-target_link_libraries(PhoneCam PRIVATE phonecam_core phonecam_platform shell32 user32 advapi32 dwmapi)
+add_executable(PhoneCam WIN32 main.cpp phone_session.cpp settings_store.cpp pair_window.cpp
+  ../third_party/qrcodegen/qrcodegen.cpp app.rc)
+target_include_directories(PhoneCam PRIVATE ../third_party/qrcodegen)
+target_link_libraries(PhoneCam PRIVATE phonecam_core phonecam_platform shell32 user32 gdi32 advapi32 dwmapi ole32)
 target_compile_definitions(PhoneCam PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
   target_compile_options(PhoneCam PRIVATE /W4 /permissive- /utf-8)
