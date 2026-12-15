@@ -19,10 +19,12 @@ add_library(phonecam_platform STATIC
   decode/h264_decoder.cpp
   render/preview_renderer.cpp
   render/frame_converter.cpp
-  output/camera_output.cpp)
+  output/camera_output.cpp
+  audio/audio_devices.cpp
+  audio/wasapi_render.cpp)
 target_include_directories(phonecam_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(phonecam_platform PUBLIC phonecam_core phonecam_sender
-  ws2_32 iphlpapi crypt32 bcrypt phonecam_crypto_bcrypt d3d11 dxgi d2d1 dwrite mfplat mf mfuuid wmcodecdspuuid ole32 oleaut32 uuid)
+  ws2_32 iphlpapi crypt32 bcrypt phonecam_crypto_bcrypt d3d11 dxgi d2d1 dwrite mfplat mf mfuuid wmcodecdspuuid ole32 oleaut32 uuid avrt)
 target_compile_definitions(phonecam_platform PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
   target_compile_options(phonecam_platform PRIVATE /W4 /permissive- /utf-8)

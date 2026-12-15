@@ -10,11 +10,15 @@
 #include <sstream>
 
 #include "../platform/common/clock.h"
+#include "../platform/audio/audio_devices.h"
+#include "../platform/audio/wasapi_render.h"
 #include "../platform/decode/h264_decoder.h"
 #include "../platform/link/phone_link.h"
 #include "../platform/output/camera_output.h"
 #include "../platform/render/frame_converter.h"
 #include "../platform/render/preview_renderer.h"
+#include "phonecam/core/audio_jitter.h"
+#include "phonecam/core/av_sync.h"
 #include "phonecam/core/stats.h"
 
 namespace phonecam {
@@ -66,6 +70,21 @@ bool create_device(ComPtr<ID3D11Device>& dev) {
 
 std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
+std::wstring audio_line(bool open, const std::wstring& problem, const AudioJitterStats& js,
+                        const LinkSnapshot& link) {
+  std::wostringstream o;
+  o << std::fixed << std::setprecision(0);
+  if (!open) {
+    o << L"microphone: not playing (" << problem << L")";
+  } else if (link.state != LinkState::Connected || link.audio_per_s < 1) {
+    o << L"microphone: virtual cable open, waiting for audio";
+  } else {
+    o << L"microphone: playing, delay " << js.fill_ms << L" ms (target " << js.target_ms << L"), underruns "
+      << js.underruns << L", trimmed " << js.drops;
+  }
+  return o.str();
+}
+
 const wchar_t* problem_text(LinkProblem p) {
   switch (p) {
     case LinkProblem::WrongKey: return L"the phone does not share this PC's key. Pair the phone again.";
@@ -81,7 +100,8 @@ struct Overlay {
   std::wstring text(const std::wstring& host, const LinkSnapshot& link, bool hardware,
                     const wchar_t* decoder_error, double shown_fps, double recv_screen_avg_ms,
                     double recv_screen_max_ms, double enc_screen_avg_ms, double enc_screen_max_ms,
-                    bool have_frame, const std::wstring& camera_line) const {
+                    bool have_frame, const std::wstring& camera_line,
+                    const std::wstring& audio_line) const {
     std::wostringstream o;
     o << std::fixed << std::setprecision(1);
     o << L"PhoneCam preview   " << (hardware ? L"[hardware decode]" : L"[software decode]") << L"\n";
@@ -111,12 +131,18 @@ struct Overlay {
       }
     }
     if (!camera_line.empty()) o << camera_line << L"\n";
+    if (!audio_line.empty()) o << audio_line << L"\n";
     if (decoder_error && *decoder_error) o << L"decoder: " << decoder_error << L"\n";
     return o.str();
   }
 };
 
 }  // namespace
+
+PhoneSession::AudioStatus PhoneSession::audio_status() {
+  std::lock_guard<std::mutex> lk(status_mu_);
+  return audio_;
+}
 
 LinkSnapshot PhoneSession::status() {
   std::lock_guard<std::mutex> lk(status_mu_);
@@ -130,6 +156,7 @@ void PhoneSession::start(const LinkConfig& config, std::function<void(const Link
     return;
   }
   if (thread_.joinable()) thread_.join();
+  audio_offset_ms_ = options.audio_offset_ms;
   running_ = true;
   thread_ = std::thread([this, config, on_connected = std::move(on_connected), options]() mutable {
     run(config, std::move(on_connected), options);
@@ -201,13 +228,22 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
     std::int64_t last_send_us = 0, last_frame_us = 0, last_consumer_check = 0;
     bool consumer = false;
 
-    if (ready) link.start(config, std::move(on_connected));
+    // Microphone: phone audio -> jitter buffer (the lip-sync delay) -> WASAPI -> "CABLE Input".
+    AudioJitterBuffer jitter;
+    WasapiRender audio_out;
+    std::int64_t last_audio_try = -10'000'000;
+    std::wstring audio_problem = L"checking the virtual cable...";
+    if (ready) {
+      link.set_audio_sink([&jitter](const std::int16_t* s, std::size_t n) { jitter.push(s, n); },
+                          [&jitter] { jitter.reset(); });
+      link.start(config, std::move(on_connected));
+    }
 
     DecodedFrame last;
     bool have_frame = false;
     RateMeter shown;
     WindowStat recv_screen, enc_screen;
-    std::int64_t last_draw = 0, last_status = 0;
+    std::int64_t last_draw = 0, last_status = 0, last_target = 0;
 
     MSG msg;
     bool quit = hwnd == nullptr;
@@ -266,8 +302,36 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
       if (ready && now - last_status > 100'000) {
         last_status = now;
         const LinkSnapshot snap = link.snapshot();
+        const AudioJitterStats js = jitter.stats();
         std::lock_guard<std::mutex> lk(status_mu_);
         status_ = snap;
+        audio_.device_open = audio_out.running();
+        audio_.problem = audio_problem;
+        audio_.fill_ms = js.fill_ms;
+        audio_.target_ms = js.target_ms;
+        audio_.underruns = js.underruns;
+        audio_.drops = js.drops;
+      }
+
+      // Microphone output: (re)open the virtual cable now and then, so installing or renaming it while
+      // the app runs just works. Without VB-CABLE the audio is simply not played.
+      if (ready && (!audio_out.running() || audio_out.failed()) && now - last_audio_try > 3'000'000) {
+        last_audio_try = now;
+        if (audio_out.failed()) audio_out.close();
+        const MicSetupInfo mic = check_mic_setup();
+        if (mic.result.state == MicSetup::CableMissing) {
+          audio_problem = L"VB-CABLE is not installed";
+        } else if (!audio_out.open(mic.render_id, &jitter)) {
+          audio_problem = L"cannot open the virtual cable: " + audio_out.error();
+        } else {
+          audio_problem.clear();
+        }
+      }
+
+      // Lip sync: hold the audio as long as the picture takes to reach the camera, plus the user's offset.
+      if (ready && now - last_target > 500'000) {
+        last_target = now;
+        jitter.set_target_ms(audio_target_ms(have_frame ? recv_screen.average(now) / 1000.0 : 30.0, audio_offset_ms_));
       }
 
       // Virtual camera output: send a new picture as soon as it is decoded (at most out_fps),
@@ -312,7 +376,8 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
                              : L"virtual camera: " + std::to_wstring(options.out_width) + L"x" +
                                    std::to_wstring(options.out_height) + L" @" +
                                    std::to_wstring(static_cast<int>(options.out_fps)) +
-                                   (consumer ? L", an app is using it" : L", no app is using it"));
+                                   (consumer ? L", an app is using it" : L", no app is using it"),
+                         audio_line(audio_out.running(), audio_problem, jitter.stats(), snap));
         }
         if (!renderer.present(have_frame && snap.state == LinkState::Connected ? &last : nullptr,
                               text)) {
@@ -335,6 +400,7 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
       if (IsWindow(hwnd)) DestroyWindow(hwnd);
     }
     hwnd_ = nullptr;
+    audio_out.close();
   }
   if (mf_ok) MFShutdown();
   CoUninitialize();

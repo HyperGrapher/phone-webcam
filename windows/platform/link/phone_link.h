@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -72,6 +73,14 @@ class PhoneLink {
   void start(const LinkConfig& config, std::function<void(const LinkConnected&)> on_connected = {});
   void stop();
 
+  /// Phone audio (mono s16 at 48 kHz) as it arrives; `reset` runs when a new connection starts.
+  /// Both run on the link thread. Set before start().
+  using AudioSink = std::function<void(const std::int16_t* samples, std::size_t count)>;
+  void set_audio_sink(AudioSink sink, std::function<void()> reset) {
+    audio_sink_ = std::move(sink);
+    audio_reset_ = std::move(reset);
+  }
+
   /// Signalled when an access unit is queued.
   HANDLE video_event() const { return event_; }
   bool pop_video(AccessUnit& out);
@@ -92,6 +101,8 @@ class PhoneLink {
 
   LinkConfig config_;
   std::function<void(const LinkConnected&)> on_connected_;
+  AudioSink audio_sink_;
+  std::function<void()> audio_reset_;
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> keyframe_requested_{false};

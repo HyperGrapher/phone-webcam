@@ -2,12 +2,14 @@
 // PhoneCam.exe: a single-instance tray app. Pairs with the phone (QR code), finds it on the Wi-Fi
 // automatically, and feeds its picture to the PhoneCam virtual camera.
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>
 
 #include <cwchar>
 #include <memory>
 #include <string>
 
+#include "../platform/audio/audio_devices.h"
 #include "pair_window.h"
 #include "phone_session.h"
 #include "phonecam/core/version.h"
@@ -30,6 +32,10 @@ constexpr UINT kCmdPair = 1004;
 constexpr UINT kCmdForget = 1005;
 constexpr UINT kCmdManual = 1006;
 constexpr UINT kCmdAuto = 1007;
+constexpr UINT kCmdMicSetup = 1008;
+constexpr UINT kCmdSyncLater = 1009;
+constexpr UINT kCmdSyncEarlier = 1010;
+constexpr UINT kCmdSyncReset = 1011;
 constexpr UINT_PTR kTipTimer = 1;
 constexpr wchar_t kClass[] = L"PhoneCamTrayWindow";
 constexpr wchar_t kMutex[] = L"Local\\PhoneCam.SingleInstance";
@@ -171,6 +177,63 @@ void AskManual(HWND owner) {
   DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_CONNECT), owner, ConnectProc, 0);
 }
 
+std::wstring MicLine(phonecam::MicSetup state) {
+  switch (state) {
+    case phonecam::MicSetup::Ready: return L"Microphone: PhoneMic Output is ready";
+    case phonecam::MicSetup::NeedsRename: return L"Microphone: rename the VB-CABLE recording device";
+    case phonecam::MicSetup::CableMissing: break;
+  }
+  return L"Microphone: VB-CABLE is not installed";
+}
+
+// Walks the user through VB-CABLE: install it, then rename its recording device to "PhoneMic Output".
+void MicGuide(HWND owner) {
+  const auto info = phonecam::check_mic_setup();
+  switch (info.result.state) {
+    case phonecam::MicSetup::Ready:
+      MessageBoxW(owner,
+                  L"The microphone is ready.\n\nIn Zoom, Meet, Discord and other apps choose the microphone "
+                  L"\"PhoneMic Output\". The phone's voice plays into it while the phone is connected.",
+                  L"PhoneCam microphone", MB_ICONINFORMATION);
+      return;
+    case phonecam::MicSetup::NeedsRename:
+      if (MessageBoxW(owner,
+                      L"VB-CABLE is installed. One step is left: give its microphone the name PhoneMic Output.\n\n"
+                      L"1. Click Yes. The Windows sound settings open on the Recording tab.\n"
+                      L"2. Right-click \"CABLE Output\" and choose Properties.\n"
+                      L"3. In the name box at the top type:  PhoneMic Output  and click OK.\n"
+                      L"4. Choose \"PhoneMic Output\" as the microphone in your apps.\n\n"
+                      L"Open the sound settings now?",
+                      L"PhoneCam microphone", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+        ShellExecuteW(owner, L"open", L"control.exe", L"mmsys.cpl,,1", nullptr, SW_SHOWNORMAL);
+      }
+      return;
+    case phonecam::MicSetup::CableMissing:
+      if (MessageBoxW(owner,
+                      L"PhoneCam sends the phone's voice into a free virtual audio cable called VB-CABLE, "
+                      L"made by VB-Audio. It is not installed.\n\n"
+                      L"1. Click Yes to open the download page and download the VB-CABLE pack.\n"
+                      L"2. Unzip it, right-click VBCABLE_Setup_x64.exe and choose Run as administrator, "
+                      L"then Install Driver.\n"
+                      L"3. Restart Windows, then open this guide again from the tray menu.\n\n"
+                      L"Open the download page now?",
+                      L"PhoneCam microphone", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+        ShellExecuteW(owner, L"open", L"https://vb-audio.com/Cable/", nullptr, nullptr, SW_SHOWNORMAL);
+      }
+      return;
+  }
+}
+
+void ChangeSync(int delta_ms, bool reset) {
+  int v = reset ? 0 : g_settings.audio_offset_ms + delta_ms;
+  if (v < -200) v = -200;
+  if (v > 200) v = 200;
+  g_settings.audio_offset_ms = v;
+  g_options.audio_offset_ms = v;
+  g_session.set_audio_offset(v);
+  g_store.save(g_settings);
+}
+
 void AddTrayIcon(HWND hwnd) {
   g_nid.cbSize = sizeof(g_nid);
   g_nid.hWnd = hwnd;
@@ -196,6 +259,19 @@ void ShowMenu(HWND hwnd) {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCmdPair, g_settings.paired() ? L"Pair a new phone..." : L"Pair phone...");
   if (g_settings.paired()) AppendMenuW(menu, MF_STRING, kCmdForget, L"Forget pairing");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  {
+    const auto mic = phonecam::check_mic_setup();
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, MicLine(mic.result.state).c_str());
+    AppendMenuW(menu, MF_STRING, kCmdMicSetup,
+                mic.result.state == phonecam::MicSetup::Ready ? L"Microphone help..." : L"Set up microphone...");
+    HMENU sync = CreatePopupMenu();
+    AppendMenuW(sync, MF_STRING, kCmdSyncLater, L"Sound later (+10 ms)");
+    AppendMenuW(sync, MF_STRING, kCmdSyncEarlier, L"Sound earlier (-10 ms)");
+    AppendMenuW(sync, MF_STRING, kCmdSyncReset, L"Reset to automatic");
+    const std::wstring label = L"Lip sync correction: " + std::to_wstring(g_settings.audio_offset_ms) + L" ms";
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sync), label.c_str());  // freed with the menu
+  }
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   if (g_session.running()) AppendMenuW(menu, MF_STRING, kCmdPreview, L"Show phone preview");
   AppendMenuW(menu, MF_STRING, kCmdManual, L"Connect by IP address...");
@@ -236,6 +312,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kCmdPreview: g_session.show_preview(); break;
         case kCmdManual: AskManual(hwnd); break;
         case kCmdAuto: StartSession({}, false); break;
+        case kCmdMicSetup: MicGuide(hwnd); break;
+        case kCmdSyncLater: ChangeSync(10, false); break;
+        case kCmdSyncEarlier: ChangeSync(-10, false); break;
+        case kCmdSyncReset: ChangeSync(0, true); break;
       }
       return 0;
     case WM_DESTROY:
@@ -255,7 +335,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutex);
   if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // audio endpoint queries on the UI thread
   g_settings = g_store.load();
+  g_options.audio_offset_ms = g_settings.audio_offset_ms;
 
   WNDCLASSW wc{};
   wc.lpfnWndProc = WndProc;
@@ -295,5 +377,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     DispatchMessageW(&msg);
   }
   CloseHandle(mutex);
+  CoUninitialize();
   return static_cast<int>(msg.wParam);
 }
