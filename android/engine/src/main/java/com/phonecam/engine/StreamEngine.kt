@@ -46,24 +46,29 @@ class StreamEngine(
         config = cfg
         setState(EngineState.STARTING)
         try {
-            val enc = VideoEncoder(
-                cfg.width, cfg.height, cfg.fps, cfg.bitrate,
-                onFrame = { data, pts, flags -> server?.sendVideo(data, pts, flags) },
-                onError = { fail(it) },
-            )
-            encoder = enc
-            val encSurface = enc.prepare()
-            encoderSurface = encSurface
-            val surfaces = arrayListOf(encSurface)
-            if (preview != null && preview.isValid) {
-                surfaces += preview
-                includedPreview = preview
+            var enc: VideoEncoder? = null
+            val surfaces = arrayListOf<Surface>()
+            if (cfg.video) {
+                val e = VideoEncoder(
+                    cfg.width, cfg.height, cfg.fps, cfg.bitrate,
+                    onFrame = { data, pts, flags -> server?.sendVideo(data, pts, flags) },
+                    onError = { fail(it) },
+                )
+                enc = e
+                encoder = e
+                val encSurface = e.prepare()
+                encoderSurface = encSurface
+                surfaces += encSurface
+                if (preview != null && preview.isValid) {
+                    surfaces += preview
+                    includedPreview = preview
+                }
             }
 
             val pair = pairing ?: throw IllegalStateException("Not paired. Scan the QR code shown by PhoneCam on your PC first.")
             val srv = StreamServer(
                 cfg.port, pair.key, pair.phoneId, pair.pcId,
-                helloJson = { helloJson(cfg) },
+                helloJson = { StreamConfig.helloJson(cfg) },
                 onClientChanged = { connected -> if (connected) encoder?.requestKeyframe() },
                 onControl = { j -> if (j.optString("t") == "keyframe") encoder?.requestKeyframe() },
                 onError = { fail(it) },
@@ -80,10 +85,14 @@ class StreamEngine(
                 ).also { it.start() }
             }
 
-            enc.start()
-            val cam = CameraController(context)
-            camera = cam
-            cam.open(cfg.cameraId, surfaces, cfg.fps, onReady = { onCameraReady() }, onError = { fail(it) })
+            if (enc != null) {
+                enc.start()
+                val cam = CameraController(context)
+                camera = cam
+                cam.open(cfg.cameraId, surfaces, cfg.fps, onReady = { onCameraReady() }, onError = { fail(it) })
+            } else {
+                onCameraReady()  // voice only: nothing to wait for, the microphone is already running
+            }
         } catch (e: Exception) {
             fail(e.message ?: e.javaClass.simpleName)
             throw e
@@ -138,14 +147,15 @@ class StreamEngine(
         var lastT = SystemClock.elapsedRealtime()
         while (state == EngineState.STREAMING) {
             try { Thread.sleep(1000) } catch (_: InterruptedException) { return }
-            val enc = encoder ?: return
+            val enc = encoder  // null for a voice-only stream
+            if (enc == null && config?.video != false) return
             val now = SystemClock.elapsedRealtime()
             val dt = (now - lastT) / 1000.0
-            val frames = enc.framesOut.get()
-            val bytes = enc.bytesOut.get()
+            val frames = enc?.framesOut?.get() ?: 0L
+            val bytes = enc?.bytesOut?.get() ?: 0L
             val s = server
             // A video drop asks for a keyframe so the decoder can resume.
-            if (s?.takeKeyframeRequest() == true) enc.requestKeyframe()
+            if (s?.takeKeyframeRequest() == true) enc?.requestKeyframe()
             statsSink(
                 StatsSnapshot(
                     fps = (frames - lastFrames) / dt,
@@ -195,15 +205,6 @@ class StreamEngine(
         statsThread?.interrupt()
         statsThread = null
     }
-
-    private fun helloJson(cfg: StreamConfig): String = JSONObject()
-        .put("t", "caps")
-        .put("version", 1)
-        .put("camera", cfg.cameraId)
-        .put("width", cfg.width).put("height", cfg.height).put("fps", cfg.fps)
-        .put("bitrate", cfg.bitrate)
-        .put("audio", if (cfg.mic) JSONObject().put("rate", 48000).put("channels", 1).put("samples", 480) else JSONObject.NULL)
-        .toString()
 
     companion object {
         /** First private IPv4 address, preferring Wi-Fi; null when offline. */

@@ -16,7 +16,12 @@ std::optional<PhoneCaps> parse_caps(std::string_view text) {
     c.height = j.value("height", 0);
     c.fps = j.value("fps", 0);
     c.bitrate = j.value("bitrate", 0);
-    if (c.width <= 0 || c.height <= 0 || c.width > 8192 || c.height > 8192) return std::nullopt;
+    if (j.contains("video") && j["video"].is_boolean() && !j["video"].get<bool>()) {
+      c.has_video = false;  // voice only: it must really have audio, and no picture size is expected
+      if (!(j.contains("audio") && j["audio"].is_object())) return std::nullopt;
+    } else if (c.width <= 0 || c.height <= 0 || c.width > 8192 || c.height > 8192) {
+      return std::nullopt;
+    }
     if (j.contains("audio") && j["audio"].is_object()) {
       const auto& a = j["audio"];
       c.has_audio = true;

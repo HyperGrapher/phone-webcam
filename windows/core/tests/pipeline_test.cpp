@@ -132,6 +132,18 @@ TEST_CASE("nv12 conversion hits the reference colours") {
   CHECK(red[0] <= 6);
 }
 
+TEST_CASE("caps: a voice-only stream has no picture size but must have audio") {
+  const auto c = parse_caps(R"({"t":"caps","version":1,"video":false,"audio":{"rate":48000,"channels":1,"samples":480}})");
+  REQUIRE(c);
+  CHECK_FALSE(c->has_video);
+  CHECK(c->has_audio);
+  CHECK(c->width == 0);
+  CHECK_FALSE(parse_caps(R"({"t":"caps","version":1,"video":false,"audio":null})"));
+  const auto v = parse_caps(R"({"t":"caps","version":1,"width":1280,"height":720,"fps":30,"bitrate":1,"audio":null})");
+  REQUIRE(v);
+  CHECK(v->has_video);
+}
+
 TEST_CASE("caps parsing accepts the phone's message and rejects junk") {
   auto c = parse_caps(
       R"({"t":"caps","version":1,"debugPlaintext":true,"camera":"0","width":1920,"height":1080,)"

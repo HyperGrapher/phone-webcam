@@ -141,7 +141,9 @@ struct Overlay {
       o << L"searching for the paired phone (open the app, tap Start streaming)...\n";
       if (link.problem != LinkProblem::None) o << L"problem: " << problem_text(link.problem) << L"\n";
     }
-    if (link.caps) {
+    if (link.caps && !link.caps->has_video) {
+      o << L"voice only: the phone sends sound, no picture\n";
+    } else if (link.caps) {
       o << L"requested " << link.caps->width << L"x" << link.caps->height << L" @" << link.caps->fps
         << L" fps, " << link.caps->bitrate / 1e6 << L" Mbit/s\n";
     }

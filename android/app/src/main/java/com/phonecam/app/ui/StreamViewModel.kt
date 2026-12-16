@@ -22,6 +22,10 @@ data class StreamUi(
     val camera: CameraOption? = null,
     val mode: QualityMode? = null,
     val mic: Boolean = true,
+    /** Voice only: send just the microphone, no camera. */
+    val voiceOnly: Boolean = false,
+    /** Show the camera live view on this screen. Off by default: it costs battery and is rarely needed. */
+    val showPreview: Boolean = false,
     val loadError: String? = null,
 )
 
@@ -32,7 +36,16 @@ class StreamViewModel(app: Application) : AndroidViewModel(app) {
     val stats = PhoneCamEngine.stats
     val pairing = PhoneCamEngine.pairingState
 
+    private val prefs = app.getSharedPreferences("stream_ui", android.content.Context.MODE_PRIVATE)
+
     init {
+        _ui.update {
+            it.copy(
+                mic = prefs.getBoolean("mic", true),
+                voiceOnly = prefs.getBoolean("voice_only", false),
+                showPreview = prefs.getBoolean("show_preview", false),
+            )
+        }
         viewModelScope.launch {
             try {
                 val caps = withContext(Dispatchers.Default) { PhoneCamEngine.caps(getApplication()) }
@@ -46,10 +59,27 @@ class StreamViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectCamera(c: CameraOption) = _ui.update { it.copy(camera = c, mode = defaultMode(c)) }
     fun selectMode(m: QualityMode) = _ui.update { it.copy(mode = m) }
-    fun setMic(on: Boolean) = _ui.update { it.copy(mic = on) }
+    fun setMic(on: Boolean) {
+        prefs.edit().putBoolean("mic", on).apply()
+        _ui.update { it.copy(mic = on) }
+    }
+
+    fun setVoiceOnly(on: Boolean) {
+        prefs.edit().putBoolean("voice_only", on).apply()
+        _ui.update { it.copy(voiceOnly = on) }
+    }
+
+    fun setShowPreview(on: Boolean) {
+        prefs.edit().putBoolean("show_preview", on).apply()
+        _ui.update { it.copy(showPreview = on) }
+    }
 
     fun start() {
         val s = _ui.value
+        if (s.voiceOnly) {
+            PhoneCamEngine.start(getApplication(), StreamConfig.voiceOnly())
+            return
+        }
         val cam = s.camera ?: return
         val mode = s.mode ?: return
         PhoneCamEngine.start(
