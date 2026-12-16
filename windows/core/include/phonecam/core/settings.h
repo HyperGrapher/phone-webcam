@@ -28,6 +28,13 @@ struct Settings {
   bool desktop_cursor = true;
   bool desktop_fill = false;  // false = fit with black bars, true = fill and crop
   int desktop_fps = 30;       // 15 or 30
+  // PC sound and mixer (M8)
+  std::string mic_mode = "phone";  // "phone", "pc" or "both"
+  int phone_gain_pct = 100;       // 0..200
+  int pc_gain_pct = 100;          // 0..200
+  bool mic_mute = false;
+  std::string loopback_id;        // endpoint id of the output device to capture; empty = the Windows default
+  std::string loopback_name;      // its friendly name, for the menu
   int audio_offset_ms = 0;  // lip-sync correction, -200..200; positive delays the sound
 
   bool paired() const { return pc_id.has_value() && !key_blob.empty(); }

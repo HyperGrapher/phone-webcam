@@ -28,6 +28,12 @@ std::string settings_to_json(const Settings& s) {
   j["last_host"] = s.last_host;
   j["last_port"] = s.last_port;
   j["audio_offset_ms"] = s.audio_offset_ms;
+  j["mic_mode"] = s.mic_mode;
+  j["phone_gain_pct"] = s.phone_gain_pct;
+  j["pc_gain_pct"] = s.pc_gain_pct;
+  j["mic_mute"] = s.mic_mute;
+  j["loopback_id"] = s.loopback_id;
+  j["loopback_name"] = s.loopback_name;
   j["source"] = s.source;
   j["source_monitor"] = s.source_monitor;
   j["source_region"] = {s.source_region.left, s.source_region.top, s.source_region.right, s.source_region.bottom};
@@ -53,6 +59,23 @@ std::optional<Settings> settings_from_json(std::string_view text) {
     if (j.contains("last_port") && j["last_port"].is_number_integer()) {
       const auto p = j["last_port"].get<long long>();
       if (p > 0 && p < 65536) s.last_port = static_cast<std::uint16_t>(p);
+    }
+    if (j.contains("mic_mode") && j["mic_mode"].is_string()) {
+      const auto m = j["mic_mode"].get<std::string>();
+      if (m == "phone" || m == "pc" || m == "both") s.mic_mode = m;
+    }
+    for (const char* key : {"phone_gain_pct", "pc_gain_pct"}) {
+      if (j.contains(key) && j[key].is_number_integer()) {
+        const auto g = j[key].get<long long>();
+        if (g >= 0 && g <= 200) (std::string(key) == "phone_gain_pct" ? s.phone_gain_pct : s.pc_gain_pct) = static_cast<int>(g);
+      }
+    }
+    if (j.contains("mic_mute") && j["mic_mute"].is_boolean()) s.mic_mute = j["mic_mute"].get<bool>();
+    if (j.contains("loopback_id") && j["loopback_id"].is_string() && j["loopback_id"].get<std::string>().size() < 200) {
+      s.loopback_id = j["loopback_id"].get<std::string>();
+    }
+    if (j.contains("loopback_name") && j["loopback_name"].is_string() && j["loopback_name"].get<std::string>().size() < 200) {
+      s.loopback_name = j["loopback_name"].get<std::string>();
     }
     if (j.contains("audio_offset_ms") && j["audio_offset_ms"].is_number_integer()) {
       const auto o = j["audio_offset_ms"].get<long long>();
