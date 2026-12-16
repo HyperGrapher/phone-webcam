@@ -8,7 +8,7 @@
 
 namespace phonecam {
 
-enum class SourceKind { Phone, Monitor, Region, Window };
+enum class SourceKind { Phone, Monitor, Region, Window, Off };  // Off: all streams stopped
 
 /// What feeds the virtual camera.
 struct SourceSpec {
@@ -20,7 +20,8 @@ struct SourceSpec {
   bool fill = false;      // false: whole desktop picture with bars; true: cover and crop
   int fps = 30;           // desktop frame rate, 15 or 30
 
-  bool desktop() const { return kind != SourceKind::Phone; }
+  bool desktop() const { return kind == SourceKind::Monitor || kind == SourceKind::Region || kind == SourceKind::Window; }
+  bool off() const { return kind == SourceKind::Off; }
 };
 
 /// What the session reports back.

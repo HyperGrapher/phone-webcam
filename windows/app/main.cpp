@@ -6,6 +6,7 @@
 #include <shellapi.h>
 
 #include <cwchar>
+#include <functional>
 #include <vector>
 #include <memory>
 #include <string>
@@ -14,6 +15,7 @@
 #include "../platform/capture/monitors.h"
 #include "../platform/capture/window_capture.h"
 #include "../platform/capture/window_list.h"
+#include "command_palette.h"
 #include "live_indicator.h"
 #include "region_picker.h"
 #include "source_spec.h"
@@ -45,12 +47,15 @@ constexpr UINT kCmdSyncEarlier = 1010;
 constexpr UINT kCmdSyncReset = 1011;
 constexpr UINT kCmdSrcPhone = 1020;
 constexpr UINT kCmdSrcRegion = 1021;
+constexpr UINT kCmdStopAll = 1026;
 constexpr UINT kCmdOptCursor = 1022;
 constexpr UINT kCmdOptFill = 1023;
 constexpr UINT kCmdOptFps15 = 1024;
 constexpr UINT kCmdOptFps30 = 1025;
 constexpr UINT kCmdSrcMonitor0 = 1100;  // + monitor index (up to 16)
 constexpr UINT kCmdSrcWindow0 = 1200;   // + index into g_windows (up to 24)
+constexpr UINT kMsgRunCommand = WM_APP + 3;  // lParam: std::function<void()>* (heap)
+constexpr int kHotkeyPalette = 2;       // Ctrl+Win+Alt+P: command menu
 constexpr int kHotkeyToggle = 1;        // Ctrl+Alt+P: phone <-> last desktop source
 constexpr UINT_PTR kTipTimer = 1;
 constexpr wchar_t kClass[] = L"PhoneCamTrayWindow";
@@ -114,11 +119,13 @@ std::wstring SourceName(const phonecam::SourceSpec& sp) {
     case phonecam::SourceKind::Monitor: return L"monitor " + std::to_wstring(sp.monitor + 1);
     case phonecam::SourceKind::Region: return L"a screen region";
     case phonecam::SourceKind::Window: return L"a window";
+    case phonecam::SourceKind::Off: return L"nothing";
   }
   return L"";
 }
 
 std::wstring StatusLine() {
+  if (g_source.off()) return L"All streams stopped";
   if (g_source.desktop()) {
     if (!g_source_problem.empty()) return g_source_problem;
     return L"Desktop live: camera shows " + SourceName(g_source);
@@ -331,15 +338,23 @@ void SaveSource() {
 }
 
 void RefreshIndicator(const phonecam::SourceStatus& st) {
-  if (g_source.desktop() && g_source_problem.empty() && st.screen.width() > 0) {
-    phonecam::show_live_indicator(st.screen);
-  } else {
+  if (!g_source.desktop()) {
     phonecam::hide_live_indicator();
+    return;
   }
+  phonecam::IRect area = st.screen;
+  if (g_source.kind == phonecam::SourceKind::Window && IsWindow(g_source.window)) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(g_source.window, MONITOR_DEFAULTTONEAREST), &mi)) {
+      area = {mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom};
+    }
+  }
+  if (area.width() > 0) phonecam::show_live_indicator(area);  // no-op when nothing changed: no flicker
 }
 
 void ApplyTrayIcon() {
-  const bool live = g_source.desktop() && g_source_problem.empty();
+  const bool live = g_source.desktop();
   g_nid.hIcon = live ? g_icon_live : g_icon_normal;
   g_nid.uFlags = NIF_ICON;
   Shell_NotifyIconW(NIM_MODIFY, &g_nid);
@@ -352,7 +367,7 @@ void SetSource(const phonecam::SourceSpec& sp, bool remember = true) {
   g_source_problem.clear();
   g_session.set_source(g_source);
   if (remember) SaveSource();
-  phonecam::hide_live_indicator();
+  if (!sp.desktop()) phonecam::hide_live_indicator();
   ApplyTrayIcon();
   UpdateTipNow();
 }
@@ -361,7 +376,7 @@ void SetSource(const phonecam::SourceSpec& sp, bool remember = true) {
 void PollSource() {
   const phonecam::SourceStatus st = g_session.source_status();
   bool changed = false;
-  if (st.kind != g_source.kind && g_source.desktop() && st.kind == phonecam::SourceKind::Phone) {
+  if (st.kind != g_source.kind && g_source.desktop() && st.kind == phonecam::SourceKind::Phone) {  // e.g. the window closed
     // The session fell back to the phone (for example the captured window was closed).
     g_source.kind = phonecam::SourceKind::Phone;
     SaveSource();
@@ -397,7 +412,11 @@ void PickRegion() {
 }
 
 void ToggleSourceHotkey() {
-  if (g_source.desktop()) {
+  if (g_source.off()) {
+    phonecam::SourceSpec sp = g_source;
+    sp.kind = phonecam::SourceKind::Phone;
+    SetSource(sp);
+  } else if (g_source.desktop()) {
     phonecam::SourceSpec sp = g_source;
     sp.kind = phonecam::SourceKind::Phone;
     SetSource(sp);
@@ -412,6 +431,55 @@ void ToggleSourceHotkey() {
     sp.monitor = 0;
     SetSource(sp);
   }
+}
+
+
+void ChooseOption(UINT cmd);
+
+void StopAll() {
+  phonecam::SourceSpec sp = g_source;
+  sp.kind = phonecam::SourceKind::Off;
+  SetSource(sp, false);  // not remembered: the next start is the phone again
+}
+
+// The command menu (Ctrl+Win+Alt+P): everything useful during a stream, searchable by typing.
+void ShowCommandMenu() {
+  using phonecam::PaletteCommand;
+  using phonecam::SourceKind;
+  std::vector<PaletteCommand> cmds;
+  auto src = [](SourceKind k, int monitor = 0, HWND w = nullptr) {
+    return [k, monitor, w] {
+      phonecam::SourceSpec sp = g_source;
+      sp.kind = k;
+      sp.monitor = monitor;
+      sp.window = w;
+      SetSource(sp, k != SourceKind::Window);
+    };
+  };
+  cmds.push_back({g_source.kind == SourceKind::Phone ? L"Phone camera (current)" : L"Phone camera", src(SourceKind::Phone)});
+  const auto mons = phonecam::list_monitors();
+  for (std::size_t i = 0; i < mons.size() && i < 16; ++i) {
+    cmds.push_back({L"Desktop: Monitor " + std::to_wstring(i + 1) + L" (" + std::to_wstring(mons[i].rect.width()) + L"x" +
+                        std::to_wstring(mons[i].rect.height()) + L")" + (mons[i].primary ? L" - main" : L""),
+                    src(SourceKind::Monitor, static_cast<int>(i))});
+  }
+  cmds.push_back({L"Desktop: Screen region...", [] { PickRegion(); }});
+  if (phonecam::WindowCapture::supported()) {
+    for (const auto& w : phonecam::list_capturable_windows(24)) {
+      std::wstring t = w.title.size() > 70 ? w.title.substr(0, 67) + L"..." : w.title;
+      cmds.push_back({L"Window: " + t, src(SourceKind::Window, 0, w.hwnd)});
+    }
+  }
+  if (!g_source.off()) cmds.push_back({L"Stop all streams (camera and desktop)", [] { StopAll(); }});
+  cmds.push_back({g_source.cursor ? L"Hide mouse pointer in the desktop picture" : L"Show mouse pointer in the desktop picture",
+                  [] { ChooseOption(kCmdOptCursor); }});
+  cmds.push_back({g_source.fill ? L"Desktop picture: fit with bars" : L"Desktop picture: fill (crop)", [] { ChooseOption(kCmdOptFill); }});
+  cmds.push_back({g_source.fps == 30 ? L"Desktop 15 fps (saves power)" : L"Desktop 30 fps", [] { ChooseOption(g_source.fps == 30 ? kCmdOptFps15 : kCmdOptFps30); }});
+  cmds.push_back({L"Show phone preview window", [] { g_session.show_preview(); }});
+  cmds.push_back({L"Sound later (+10 ms)", [] { ChangeSync(10, false); }});
+  cmds.push_back({L"Sound earlier (-10 ms)", [] { ChangeSync(-10, false); }});
+  cmds.push_back({L"Quit PhoneCam", [] { DestroyWindow(g_hwnd); }});
+  phonecam::show_command_palette(g_hwnd, kMsgRunCommand, std::move(cmds));
 }
 
 void AppendSourceMenu(HMENU menu) {
@@ -444,13 +512,16 @@ void AppendSourceMenu(HMENU menu) {
   }
   AppendMenuW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(wins), L"Window");
   AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(sub, MF_STRING | (g_source.off() ? MF_CHECKED : 0), kCmdStopAll, L"Stop all streams");
+  AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(sub, MF_STRING | (g_source.cursor ? MF_CHECKED : 0), kCmdOptCursor, L"Show mouse pointer");
   AppendMenuW(sub, MF_STRING | (g_source.fill ? MF_CHECKED : 0), kCmdOptFill, L"Fill the picture (crop) instead of fitting");
   AppendMenuW(sub, MF_STRING | (g_source.fps == 15 ? MF_CHECKED : 0), kCmdOptFps15, L"Desktop 15 fps (saves power)");
   AppendMenuW(sub, MF_STRING | (g_source.fps == 30 ? MF_CHECKED : 0), kCmdOptFps30, L"Desktop 30 fps");
   AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"Hotkey Ctrl+Alt+P: phone <-> desktop");
-  const std::wstring label = L"Camera source: " + (g_source.desktop() ? SourceName(g_source) : std::wstring(L"phone"));
+  AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"Ctrl+Alt+P: phone <-> desktop");
+  AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"Ctrl+Win+Alt+P: command menu");
+  const std::wstring label = L"Camera source: " + (g_source.off() ? std::wstring(L"stopped") : g_source.desktop() ? SourceName(g_source) : std::wstring(L"phone"));
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label.c_str());
 }
 
@@ -527,6 +598,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       AddTrayIcon(hwnd);
       SetTimer(hwnd, kTipTimer, 500, nullptr);
       RegisterHotKey(hwnd, kHotkeyToggle, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
+      RegisterHotKey(hwnd, kHotkeyPalette, MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, 'P');
       return 0;
     case WM_TIMER:
       if (wp == kTipTimer) {
@@ -536,7 +608,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_HOTKEY:
       if (wp == kHotkeyToggle) ToggleSourceHotkey();
+      if (wp == kHotkeyPalette) ShowCommandMenu();
       return 0;
+    case kMsgRunCommand: {
+      std::unique_ptr<std::function<void()>> fn(reinterpret_cast<std::function<void()>*>(lp));
+      if (*fn) (*fn)();
+      return 0;
+    }
     case kTrayMsg:
       if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) ShowMenu(hwnd);
       if (LOWORD(lp) == WM_LBUTTONDBLCLK && !g_settings.paired()) DoPair(hwnd);
@@ -565,6 +643,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           break;
         }
         case kCmdSrcRegion: PickRegion(); break;
+        case kCmdStopAll: StopAll(); break;
         case kCmdOptCursor: case kCmdOptFill: case kCmdOptFps15: case kCmdOptFps30: ChooseOption(LOWORD(wp)); break;
         default:
           if (LOWORD(wp) >= kCmdSrcMonitor0 && LOWORD(wp) < kCmdSrcMonitor0 + 16) {
@@ -587,6 +666,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
       KillTimer(hwnd, kTipTimer);
       UnregisterHotKey(hwnd, kHotkeyToggle);
+      UnregisterHotKey(hwnd, kHotkeyPalette);
+      phonecam::close_command_palette();
       phonecam::hide_live_indicator();
       phonecam::close_pair_window();
       g_session.stop();

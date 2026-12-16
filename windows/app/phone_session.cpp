@@ -253,10 +253,12 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
     std::int64_t last_audio_try = -10'000'000;
     std::wstring audio_problem = L"checking the virtual cable...";
     const bool link_on = ready && config.has_value();
+    bool link_up = false;  // the phone link is running (it is stopped while all streams are off)
     if (link_on) {
       link.set_audio_sink([&jitter](const std::int16_t* s, std::size_t n) { jitter.push(s, n); },
                           [&jitter] { jitter.reset(); });
-      link.start(*config, std::move(on_connected));
+      link.start(*config, on_connected);
+      link_up = true;
     }
 
     DecodedFrame last;
@@ -264,20 +266,21 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
 
     // Camera source: the phone, or the desktop (monitor, region, window).
     SourceSpec src;
-    bool src_desktop = false;
+    bool src_desktop = false, src_off = false;
     std::unique_ptr<DesktopCapture> dcap;
     std::unique_ptr<WindowCapture> wcap;
     std::wstring src_problem;
     IRect src_screen{};
     std::int64_t last_grab = 0, last_window_check = 0;
     auto apply_source = [&](const SourceSpec& spec) {
-      const bool was_desktop = src_desktop;
+      const bool was_desktop = src_desktop, was_off = src_off;
       dcap.reset();
       wcap.reset();
       src_problem.clear();
       src_screen = {};
       src = spec;
       src_desktop = spec.desktop();
+      src_off = spec.off();
       converter.set_fill(src_desktop && spec.fill);
       have_frame = false;
       last = DecodedFrame{};
@@ -307,7 +310,16 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
             }
           }
         }
-      } else if (was_desktop && link_on) {
+      }
+      if (src_off && link_up) {  // stop everything: the phone is disconnected and its sound stops
+        link.stop();
+        link_up = false;
+        jitter.reset();
+      } else if (!src_off && was_off && link_on && !link_up) {  // coming back: search for the phone again
+        decoder.flush();
+        link.start(*config, on_connected);
+        link_up = true;
+      } else if (!src_desktop && was_desktop && link_up) {
         decoder.flush();
         link.need_keyframe();  // the phone picture resumes at its next keyframe
       }
@@ -319,7 +331,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
     MSG msg;
     bool quit = hwnd == nullptr;
     while (!quit) {
-      HANDLE ev = link_on ? link.video_event() : nullptr;
+      HANDLE ev = link_up ? link.video_event() : nullptr;
       const DWORD r = MsgWaitForMultipleObjects(ev ? 1 : 0, ev ? &ev : nullptr, FALSE,
                                                 (camera.is_open() || src_desktop) ? 10 : 100, QS_ALLINPUT);
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -339,7 +351,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
       }
 
       bool new_frame = false;
-      if (link_on && r == WAIT_OBJECT_0) {
+      if (link_up && r == WAIT_OBJECT_0) {
         AccessUnit au;
         while (link.pop_video(au)) {
           if (src_desktop) continue;  // the desktop is the camera: phone video is not needed
@@ -418,7 +430,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
 
       if (ready && now - last_status > 100'000) {  // status for the UI
         last_status = now;
-        const LinkSnapshot snap = link_on ? link.snapshot() : LinkSnapshot{};
+        const LinkSnapshot snap = link_up ? link.snapshot() : LinkSnapshot{};
         const AudioJitterStats js = jitter.stats();
         std::lock_guard<std::mutex> lk(status_mu_);
         status_ = snap;
@@ -434,7 +446,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
 
       // Microphone output: (re)open the virtual cable now and then, so installing or renaming it while
       // the app runs just works. Without VB-CABLE the audio is simply not played.
-      if (link_on && (!audio_out.running() || audio_out.failed()) && now - last_audio_try > 3'000'000) {
+      if (link_up && (!audio_out.running() || audio_out.failed()) && now - last_audio_try > 3'000'000) {
         last_audio_try = now;
         if (audio_out.failed()) audio_out.close();
         const MicSetupInfo mic = check_mic_setup();
@@ -448,7 +460,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
       }
 
       // Lip sync: hold the audio as long as the picture takes to reach the camera, plus the user's offset.
-      if (link_on && now - last_target > 500'000) {
+      if (link_up && now - last_target > 500'000) {
         last_target = now;
         jitter.set_target_ms(audio_target_ms(have_frame && !src_desktop ? recv_screen.average(now) / 1000.0 : 30.0, audio_offset_ms_));
       }
@@ -475,10 +487,12 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
 
       if (visible && (new_frame || now - last_draw > 200'000)) {
         last_draw = now;
-        const LinkSnapshot snap = link_on ? link.snapshot() : LinkSnapshot{};
+        const LinkSnapshot snap = link_up ? link.snapshot() : LinkSnapshot{};
         std::wstring text;
         if (fatal) {
           text = std::wstring(L"PhoneCam debug preview\n") + fatal;
+        } else if (src_off) {
+          text = L"PhoneCam preview   all streams are stopped: the camera shows \"no source\".\n";
         } else if (src_desktop) {
           const wchar_t* what = src.kind == SourceKind::Window ? L"a window"
                                 : src.kind == SourceKind::Region ? L"a region of a monitor" : L"a monitor";
@@ -512,7 +526,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
       }
     }
 
-    if (link_on) link.stop();
+    if (link_up) link.stop();
     {
       std::lock_guard<std::mutex> lk(status_mu_);
       status_ = LinkSnapshot{};
