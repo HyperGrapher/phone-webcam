@@ -22,6 +22,7 @@ add_library(phonecam_platform STATIC
   output/camera_output.cpp
   audio/audio_devices.cpp
   audio/wasapi_render.cpp
+  audio/wasapi_loopback.cpp
   capture/monitors.cpp
   capture/window_list.cpp
   capture/desktop_capture.cpp

@@ -11,10 +11,10 @@
 
 namespace phonecam {
 
-bool WasapiRender::open(const std::wstring& endpoint_id, AudioJitterBuffer* source) {
+bool WasapiRender::open(const std::wstring& endpoint_id, PullFn pull) {
   close();
   id_ = endpoint_id;
-  source_ = source;
+  pull_ = std::move(pull);
   error_.clear();
   stop_ = false;
   failed_ = false;
@@ -123,7 +123,7 @@ void WasapiRender::run() {
       failed_ = true;
       break;
     }
-    source_->pull(reinterpret_cast<std::int16_t*>(data), frames);
+    pull_(reinterpret_cast<std::int16_t*>(data), frames);
     render->ReleaseBuffer(frames, 0);
   }
 

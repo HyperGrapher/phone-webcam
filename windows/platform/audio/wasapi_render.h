@@ -8,7 +8,8 @@
 #include <string>
 #include <thread>
 
-#include "phonecam/core/audio_jitter.h"
+#include <cstdint>
+#include <functional>
 
 namespace phonecam {
 
@@ -17,7 +18,8 @@ class WasapiRender {
   ~WasapiRender() { close(); }
 
   /// Opens the endpoint with this id and starts the render thread. False on failure; error() says why.
-  bool open(const std::wstring& endpoint_id, AudioJitterBuffer* source);
+  using PullFn = std::function<void(std::int16_t* out, std::size_t frames)>;  // fills `out` completely
+  bool open(const std::wstring& endpoint_id, PullFn pull);
   void close();
   bool running() const { return running_; }
   /// True once the device went away (unplugged, driver restarted): close() and open() again.
@@ -36,7 +38,7 @@ class WasapiRender {
   std::atomic<int> buffer_ms_{0};
   std::wstring error_;
   std::wstring id_;
-  AudioJitterBuffer* source_ = nullptr;
+  PullFn pull_;
   HANDLE ready_ = nullptr;   // signalled when the thread finished starting (or failed)
   bool start_ok_ = false;
 };

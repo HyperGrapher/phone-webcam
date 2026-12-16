@@ -67,14 +67,21 @@
   - Limits: Desktop Duplication works only for monitors on the same graphics adapter as the one PhoneCam renders on (a monitor on another GPU gives a message). Window capture draws a yellow border on Windows 10. Capture exclusion and the label need Windows 10 2004; before that the label is not shown (tray icon only) and PhoneCam windows may appear. Protected (DRM) video is black.
   - Not tested anywhere: everything at runtime (CI compiles it; the WinRT window capture was only compiled by MSVC in CI).
 
-- **M7 follow-ups (in review):**
+- **M7 follow-ups (merged):**
   - **Command menu** (Ctrl+Win+Alt+P, again or Esc closes): a dark centred palette on the monitor with the mouse. Type to search, Up/Down + Enter, 1-9 for the first nine rows, click. Commands: phone camera, each monitor, screen region, every capturable window, stop all streams, pointer / fit-fill / 15-30 fps, show phone preview, lip-sync +/-10 ms, quit. Hidden from capture. Search logic is `core/command_filter` (Linux-tested, 64 cases).
   - **Stop all streams:** new source "Off" (tray: Camera source > Stop all streams, or the palette). The phone link is stopped (the phone sees a disconnect and the PC stops searching), the sound stops, desktop capture stops, and the camera shows "no source" after 1 s. Choosing any source again restarts the search for the phone. Not remembered across restarts.
   - **Desktop without the phone:** already worked since M7 (the session runs unpaired or with the phone absent); confirmed and unchanged.
   - **Flicker of "DESKTOP LIVE":** the label was destroyed and recreated on every 500 ms poll, and again on any transient capture error. It now stays; it only moves when the target monitor changes (and for a window source it sits on the monitor holding the window). If capture exclusion is unavailable it is never shown (the tray icon still turns red).
 
+- **M8 (in review):** PC sound and mixer.
+  - Core (Linux-tested, 75 cases): `AudioMixer` (phone from the jitter buffer + PC sound from a bounded queue of at most 150 ms, per-input gain 0-200 %, mute, three modes; the phone buffer is always drained so it never goes stale), `LinearResampler` (streaming, chunk-independent), `downmix_to_mono`, `soft_limit` (transparent to 0.8, tanh knee, never above 1.0), `LevelMeter` + `level_to_bar` (-60..0 dBFS), `is_vb_cable_name`. Settings: `mic_mode`, `phone_gain_pct`, `pc_gain_pct`, `mic_mute`, `loopback_id/name`.
+  - Platform: `WasapiLoopback` (shared-mode loopback of the chosen playback device or the Windows default, polled every 5 ms, float32 and PCM 16/24/32 formats, mono downmix, resample to 48 kHz, detects a removed device and is reopened), `list_loopback_candidates()` (VB-CABLE never offered), `default_render_id()`. `WasapiRender` now pulls from the mixer.
+  - App: tray menu "Microphone source": phone / PC sound only / phone + PC (mixed), Mute (Ctrl+Alt+M), phone and PC volume (0-200 %), "PC sound from" device list, and an echo-risk note when the captured device is the Windows default. Switching to a PC mode shows the echo warning once. The command menu has the same mode and mute commands. The preview overlay shows the mode and live level bars (phone, PC, out, "limiting"). "Stop all streams" also mutes the mix and closes the loopback. PC sound works with no phone connected.
+  - Not tested anywhere: WASAPI loopback and mixing on a real PC (CI has no audio device), real-world drift between the loopback clock and the cable clock (the PC queue trims at 150 ms), and the echo situation in a real call.
+  - Proper meters and sliders in a settings window come with M10.
+
 ## Next
-- Owner runs the M7 checks (PR description) and the pending M6 checks. Then M8 (PC sound and mixer).
+- Owner runs the M8 checks (PR description) and the pending M6 checks. Then M9 (phone app completion).
 
 ## Open questions
 - M3 on the S7 Edge: at 1440x1080 the preview showed 17 fps while 30 fps arrived (delay avg 39 ms, max 111 ms). Only the newest decoded picture of a batch is shown, so this may be batching; unmeasured: decode and render time. Worth adding timings to the overlay if it shows up in the camera path too.
