@@ -7,11 +7,16 @@
 #include <objbase.h>
 
 #include <iomanip>
+#include <memory>
 #include <sstream>
 
 #include "../platform/common/clock.h"
 #include "../platform/audio/audio_devices.h"
 #include "../platform/audio/wasapi_render.h"
+#include "../platform/capture/desktop_capture.h"
+#include "../platform/capture/monitors.h"
+#include "../platform/capture/window_capture.h"
+#include "../platform/common/capture_exclusion.h"
 #include "../platform/decode/h264_decoder.h"
 #include "../platform/link/phone_link.h"
 #include "../platform/output/camera_output.h"
@@ -144,12 +149,25 @@ PhoneSession::AudioStatus PhoneSession::audio_status() {
   return audio_;
 }
 
+void PhoneSession::set_source(const SourceSpec& spec) {
+  {
+    std::lock_guard<std::mutex> lk(src_mu_);
+    pending_src_ = spec;
+  }
+  src_dirty_ = true;
+}
+
+SourceStatus PhoneSession::source_status() {
+  std::lock_guard<std::mutex> lk(src_mu_);
+  return src_status_;
+}
+
 LinkSnapshot PhoneSession::status() {
   std::lock_guard<std::mutex> lk(status_mu_);
   return status_;
 }
 
-void PhoneSession::start(const LinkConfig& config, std::function<void(const LinkConnected&)> on_connected,
+void PhoneSession::start(const std::optional<LinkConfig>& config, std::function<void(const LinkConnected&)> on_connected,
                          const SessionOptions& options) {
   if (running_) {
     show_preview();
@@ -172,7 +190,7 @@ void PhoneSession::stop() {
   if (thread_.joinable()) thread_.join();
 }
 
-void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected&)> on_connected,
+void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(const LinkConnected&)> on_connected,
                        SessionOptions options) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool mf_ok = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
@@ -196,6 +214,7 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
         DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
       }
     }
+    if (hwnd) exclude_from_capture(hwnd);  // never film our own preview
     hwnd_ = hwnd;
 
     ComPtr<ID3D11Device> device;
@@ -233,14 +252,66 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
     WasapiRender audio_out;
     std::int64_t last_audio_try = -10'000'000;
     std::wstring audio_problem = L"checking the virtual cable...";
-    if (ready) {
+    const bool link_on = ready && config.has_value();
+    if (link_on) {
       link.set_audio_sink([&jitter](const std::int16_t* s, std::size_t n) { jitter.push(s, n); },
                           [&jitter] { jitter.reset(); });
-      link.start(config, std::move(on_connected));
+      link.start(*config, std::move(on_connected));
     }
 
     DecodedFrame last;
     bool have_frame = false;
+
+    // Camera source: the phone, or the desktop (monitor, region, window).
+    SourceSpec src;
+    bool src_desktop = false;
+    std::unique_ptr<DesktopCapture> dcap;
+    std::unique_ptr<WindowCapture> wcap;
+    std::wstring src_problem;
+    IRect src_screen{};
+    std::int64_t last_grab = 0, last_window_check = 0;
+    auto apply_source = [&](const SourceSpec& spec) {
+      const bool was_desktop = src_desktop;
+      dcap.reset();
+      wcap.reset();
+      src_problem.clear();
+      src_screen = {};
+      src = spec;
+      src_desktop = spec.desktop();
+      converter.set_fill(src_desktop && spec.fill);
+      have_frame = false;
+      last = DecodedFrame{};
+      last_grab = 0;
+      if (src_desktop && ready) {
+        if (spec.kind == SourceKind::Window) {
+          wcap = std::make_unique<WindowCapture>();
+          if (!wcap->open(device.Get(), spec.window, spec.cursor)) {
+            src_problem = wcap->error();
+            wcap.reset();
+          }
+        } else {
+          const auto mons = list_monitors();
+          if (spec.monitor < 0 || spec.monitor >= static_cast<int>(mons.size())) {
+            src_problem = L"that monitor is not connected";
+          } else if (mons[static_cast<std::size_t>(spec.monitor)].adapter != 0) {
+            src_problem = L"that monitor is attached to another graphics card, which PhoneCam cannot capture yet";
+          } else {
+            dcap = std::make_unique<DesktopCapture>();
+            const IRect region = spec.kind == SourceKind::Region ? spec.region : IRect{};
+            if (dcap->open(device.Get(), mons[static_cast<std::size_t>(spec.monitor)].output, region, spec.cursor)) {
+              src_screen = dcap->screen_rect();
+            } else {
+              src_problem = dcap->error();
+              if (src_problem.empty()) src_problem = L"cannot capture the desktop";
+              dcap.reset();
+            }
+          }
+        }
+      } else if (was_desktop && link_on) {
+        decoder.flush();
+        link.need_keyframe();  // the phone picture resumes at its next keyframe
+      }
+    };
     RateMeter shown;
     WindowStat recv_screen, enc_screen;
     std::int64_t last_draw = 0, last_status = 0, last_target = 0;
@@ -248,9 +319,9 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
     MSG msg;
     bool quit = hwnd == nullptr;
     while (!quit) {
-      HANDLE ev = ready ? link.video_event() : nullptr;
+      HANDLE ev = link_on ? link.video_event() : nullptr;
       const DWORD r = MsgWaitForMultipleObjects(ev ? 1 : 0, ev ? &ev : nullptr, FALSE,
-                                                camera.is_open() ? 15 : 100, QS_ALLINPUT);
+                                                (camera.is_open() || src_desktop) ? 10 : 100, QS_ALLINPUT);
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) quit = true;
         TranslateMessage(&msg);
@@ -258,10 +329,20 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
       }
       if (quit) break;
 
+      if (src_dirty_.exchange(false)) {
+        SourceSpec wanted;
+        {
+          std::lock_guard<std::mutex> lk(src_mu_);
+          wanted = pending_src_;
+        }
+        apply_source(wanted);
+      }
+
       bool new_frame = false;
-      if (ready && r == WAIT_OBJECT_0) {
+      if (link_on && r == WAIT_OBJECT_0) {
         AccessUnit au;
         while (link.pop_video(au)) {
+          if (src_desktop) continue;  // the desktop is the camera: phone video is not needed
           bool accepted = decoder.decode(au.data.data(), au.data.size(), au.pts_us);
           DecodedFrame f;
           auto drain = [&] {
@@ -299,9 +380,45 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
 
       const std::int64_t now = steady_us();
 
-      if (ready && now - last_status > 100'000) {
+      if (camera.is_open() && ready && now - last_consumer_check > 200'000) {
+        last_consumer_check = now;
+        consumer = camera.consumer_connected();
+      }
+      const bool visible = hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+
+      // Desktop source: take a picture at the desktop frame rate, only while someone looks at it.
+      if (src_desktop) {
+        if (src.kind == SourceKind::Window && now - last_window_check > 1'000'000) {
+          last_window_check = now;
+          if (!IsWindow(src.window)) {  // closed: go back to the phone and say why
+            SourceSpec back;
+            back.cursor = src.cursor;
+            back.fill = src.fill;
+            back.fps = src.fps;
+            apply_source(back);
+            src_problem = L"that window was closed, so the camera is back on the phone";
+          }
+        }
+        const std::int64_t interval = 1'000'000 / (src.fps >= 30 ? 30 : 15);
+        if ((dcap || wcap) && (consumer || visible) && now - last_grab >= interval - 2000) {
+          DecodedFrame df;
+          const bool ok = dcap ? dcap->grab(df) : wcap->grab(df);
+          if (ok) {
+            last = df;
+            have_frame = true;
+            new_frame = true;
+            last_frame_us = now;
+            last_grab = now;
+            src_problem.clear();
+          } else if (dcap && !dcap->error().empty()) {
+            src_problem = dcap->error();
+          }
+        }
+      }
+
+      if (ready && now - last_status > 100'000) {  // status for the UI
         last_status = now;
-        const LinkSnapshot snap = link.snapshot();
+        const LinkSnapshot snap = link_on ? link.snapshot() : LinkSnapshot{};
         const AudioJitterStats js = jitter.stats();
         std::lock_guard<std::mutex> lk(status_mu_);
         status_ = snap;
@@ -311,11 +428,13 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
         audio_.target_ms = js.target_ms;
         audio_.underruns = js.underruns;
         audio_.drops = js.drops;
+        std::lock_guard<std::mutex> sk(src_mu_);
+        src_status_ = SourceStatus{src.kind, src_problem, src_screen};
       }
 
       // Microphone output: (re)open the virtual cable now and then, so installing or renaming it while
       // the app runs just works. Without VB-CABLE the audio is simply not played.
-      if (ready && (!audio_out.running() || audio_out.failed()) && now - last_audio_try > 3'000'000) {
+      if (link_on && (!audio_out.running() || audio_out.failed()) && now - last_audio_try > 3'000'000) {
         last_audio_try = now;
         if (audio_out.failed()) audio_out.close();
         const MicSetupInfo mic = check_mic_setup();
@@ -329,19 +448,15 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
       }
 
       // Lip sync: hold the audio as long as the picture takes to reach the camera, plus the user's offset.
-      if (ready && now - last_target > 500'000) {
+      if (link_on && now - last_target > 500'000) {
         last_target = now;
-        jitter.set_target_ms(audio_target_ms(have_frame ? recv_screen.average(now) / 1000.0 : 30.0, audio_offset_ms_));
+        jitter.set_target_ms(audio_target_ms(have_frame && !src_desktop ? recv_screen.average(now) / 1000.0 : 30.0, audio_offset_ms_));
       }
 
       // Virtual camera output: send a new picture as soon as it is decoded (at most out_fps),
       // and repeat the last one if the phone is late, so apps keep getting frames. After one
       // second without a picture we stop sending and the filter shows "no source".
       if (camera.is_open() && ready) {
-        if (now - last_consumer_check > 200'000) {
-          last_consumer_check = now;
-          consumer = camera.consumer_connected();
-        }
         const bool phone_ok =
             have_frame && last_frame_us != 0 && now - last_frame_us < 1'000'000;
         if (consumer && phone_ok) {
@@ -358,13 +473,23 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
         }
       }
 
-      const bool visible = hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd);
       if (visible && (new_frame || now - last_draw > 200'000)) {
         last_draw = now;
-        const LinkSnapshot snap = ready ? link.snapshot() : LinkSnapshot{};
+        const LinkSnapshot snap = link_on ? link.snapshot() : LinkSnapshot{};
         std::wstring text;
         if (fatal) {
           text = std::wstring(L"PhoneCam debug preview\n") + fatal;
+        } else if (src_desktop) {
+          const wchar_t* what = src.kind == SourceKind::Window ? L"a window"
+                                : src.kind == SourceKind::Region ? L"a region of a monitor" : L"a monitor";
+          text = std::wstring(L"PhoneCam preview   source: the desktop (") + what + L"), " +
+                 std::to_wstring(src.fps >= 30 ? 30 : 15) + L" fps, " + (src.fill ? L"fill" : L"fit") + L"\n";
+          if (!src_problem.empty()) text += L"problem: " + src_problem + L"\n";
+          text += (!camera_problem.empty()
+                       ? camera_problem
+                       : L"virtual camera: " + std::to_wstring(options.out_width) + L"x" + std::to_wstring(options.out_height) +
+                             (consumer ? L", an app is using it" : L", no app is using it")) + L"\n";
+          text += audio_line(audio_out.running(), audio_problem, jitter.stats(), snap);
         } else {
           Overlay ov;
           text = ov.text(widen(snap.host), snap, decoder.hardware(), decoder.error_text(), shown.per_second(now),
@@ -379,7 +504,7 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
                                    (consumer ? L", an app is using it" : L", no app is using it"),
                          audio_line(audio_out.running(), audio_problem, jitter.stats(), snap));
         }
-        if (!renderer.present(have_frame && snap.state == LinkState::Connected ? &last : nullptr,
+        if (!renderer.present(have_frame && (src_desktop || snap.state == LinkState::Connected) ? &last : nullptr,
                               text)) {
           break;  // device lost: close the window; the user can reopen it
         }
@@ -387,11 +512,13 @@ void PhoneSession::run(LinkConfig config, std::function<void(const LinkConnected
       }
     }
 
-    link.stop();
+    if (link_on) link.stop();
     {
       std::lock_guard<std::mutex> lk(status_mu_);
       status_ = LinkSnapshot{};
     }
+    dcap.reset();
+    wcap.reset();
     camera.close();
     last = DecodedFrame{};
     decoder.shutdown();

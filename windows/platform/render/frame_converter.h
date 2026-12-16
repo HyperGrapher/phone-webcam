@@ -18,6 +18,8 @@ class FrameConverter {
   bool init(ID3D11Device* device, int out_w, int out_h);
   /// Returns a pointer to out_w*out_h*3 bytes (valid until the next call), or nullptr on failure.
   const std::uint8_t* convert(const DecodedFrame& f);
+  /// false: whole picture with black bars; true: cover the output, cropping the picture's edges.
+  void set_fill(bool fill) { fill_ = fill; }
   int width() const { return out_w_; }
   int height() const { return out_h_; }
 
@@ -35,6 +37,7 @@ class FrameConverter {
   ComPtr<ID3D11Texture2D> staging_;
   int out_w_ = 0, out_h_ = 0;
   int src_w_ = 0, src_h_ = 0;
+  bool fill_ = false;
   std::vector<std::uint8_t> bgr_;
 };
 

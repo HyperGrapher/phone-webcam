@@ -18,6 +18,12 @@ TEST_CASE("settings round trip") {
   s.last_host = "192.168.1.50";
   s.last_port = 47112;
   s.audio_offset_ms = -30;
+  s.source = "region";
+  s.source_monitor = 1;
+  s.source_region = {100, 50, 740, 530};
+  s.desktop_cursor = false;
+  s.desktop_fill = true;
+  s.desktop_fps = 15;
 
   const auto back = settings_from_json(settings_to_json(s));
   REQUIRE(back.has_value());
@@ -29,6 +35,12 @@ TEST_CASE("settings round trip") {
   CHECK(back->last_host == s.last_host);
   CHECK(back->last_port == 47112);
   CHECK(back->audio_offset_ms == -30);
+  CHECK(back->source == "region");
+  CHECK(back->source_monitor == 1);
+  CHECK(back->source_region == IRect{100, 50, 740, 530});
+  CHECK_FALSE(back->desktop_cursor);
+  CHECK(back->desktop_fill);
+  CHECK(back->desktop_fps == 15);
   CHECK(back->paired());
 }
 
@@ -41,12 +53,17 @@ TEST_CASE("settings are tolerant of damage") {
   CHECK(empty->last_port == 47110);
 
   // A key with no PC id, a bad port and wrong types never produce a half pairing.
-  const auto odd = settings_from_json(R"({"key_blob":"0102","last_port":99999,"pc_name":5,"phone_id":"xyz","audio_offset_ms":9999})");
+  const auto odd = settings_from_json(R"({"key_blob":"0102","last_port":99999,"pc_name":5,"phone_id":"xyz","audio_offset_ms":9999,"source":"window","desktop_fps":24})");
   REQUIRE(odd.has_value());
   CHECK_FALSE(odd->paired());
   CHECK(odd->key_blob.empty());
   CHECK(odd->last_port == 47110);
   CHECK(odd->audio_offset_ms == 0);
+  CHECK(odd->source == "phone");
+  CHECK(odd->desktop_fps == 30);
+  const auto bad_region = settings_from_json(R"({"source":"region"})");
+  REQUIRE(bad_region.has_value());
+  CHECK(bad_region->source == "phone");
   CHECK(odd->pc_name.empty());
   CHECK_FALSE(odd->phone_id.has_value());
 }

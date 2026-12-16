@@ -54,14 +54,21 @@
 
 - **Releases (merged):** `release.yml` replaces the separate PR/dev triggers of `android.yml` and `windows.yml` (now reusable workflows). A pull request to master publishes a pre-release `dev-pr-N` (replaced on every push, deleted when the PR closes); a push to master publishes `v<VERSION>.<n>` (`VERSION` file holds `0.0`; bump it to start a new 0.x line). Assets: a bare `.apk` and one Windows zip (the Actions artifact holds plain files, so nothing is a zip inside a zip). Without signing secrets the APK is debug-signed and the release notes say so.
 
-- **M6 (in review):** phone microphone to "PhoneMic Output".
+- **M6 (merged; owner will test later):** phone microphone to "PhoneMic Output".
   - Core (Linux-tested, 58 cases): `AudioJitterBuffer` (primes to a target delay, silence on underrun then re-prime, trims excess back to the target so clock drift cannot grow the delay, bounded queue), `audio_target_ms` (lip-sync estimate: measured video path + camera hand-off + a phone-side estimate - audio output path + the user's offset, clamped 40..400 ms), `classify_mic_setup` (VB-CABLE missing / needs rename / ready from endpoint names), `audio_offset_ms` in settings.json.
   - Platform: MMDevice endpoint listing, `WasapiRender` (shared mode, event driven, 48 kHz mono s16 with Windows converting to the cable's format, MMCSS "Pro Audio", detects a removed device and is reopened).
   - App: audio frames go from `PhoneLink` into the jitter buffer and out to "CABLE Input"; the session retries opening the cable every 3 s, so installing or renaming it while running works. Tray menu: a microphone status line, "Set up microphone..." (step-by-step guide that opens the VB-CABLE download page or the Recording tab of Windows sound settings), and "Lip sync correction" (+10 / -10 ms / reset, saved). The preview overlay has a microphone line (delay, underruns, trimmed).
   - Not tested anywhere: WASAPI on a real machine (CI has no audio device), VB-CABLE, and the lip-sync constants. The phone-side camera latency is an estimate (`kPhoneVideoExtraLatencyMs = 40`); the owner's correction setting is the way to tune it.
 
+- **M7 (in review):** desktop as the camera picture.
+  - Core (Linux-tested, 62 cases): `layout.h` (`place_frame` fit/fill with even sizes, `region_on_monitor` turns a dragged rectangle into monitor + local rectangle), desktop settings in `settings.json` (`source` phone/monitor/region, monitor, region, cursor, fit/fill, 15/30 fps; windows are never remembered).
+  - Platform: DXGI Desktop Duplication (`DesktopCapture`, cursor drawn with GDI onto a GDI-compatible copy, reopens after access loss), Windows.Graphics.Capture for windows (`WindowCapture`, C++/WinRT, needs Windows 10 1903), monitor and window lists, `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` helper. The video processor now honours fit/fill.
+  - App: the session runs with or without a pairing. Desktop frames use the same convert/scale/camera-output path as phone frames, so the camera size never changes and apps do not notice a switch. Phone video is dropped while the desktop is the source and a keyframe is requested when switching back. Tray menu "Camera source": Phone, Monitor N, Screen region..., Window list; options: pointer, fit/fill, 15/30 fps. Hotkey Ctrl+Alt+P toggles phone and the last desktop source. Red tray icon and a red "DESKTOP LIVE" label (top centre of the captured monitor, click-through) while the desktop is live. PhoneCam's own windows (preview, region picker, pair window with the QR, the label) are excluded from capture.
+  - Limits: Desktop Duplication works only for monitors on the same graphics adapter as the one PhoneCam renders on (a monitor on another GPU gives a message). Window capture draws a yellow border on Windows 10. Capture exclusion and the label need Windows 10 2004; before that the label is not shown (tray icon only) and PhoneCam windows may appear. Protected (DRM) video is black.
+  - Not tested anywhere: everything at runtime (CI compiles it; the WinRT window capture was only compiled by MSVC in CI).
+
 ## Next
-- Owner runs the M6 checks (PR description). Then M7 (desktop source).
+- Owner runs the M7 checks (PR description) and the pending M6 checks. Then M8 (PC sound and mixer).
 
 ## Open questions
 - M3 on the S7 Edge: at 1440x1080 the preview showed 17 fps while 30 fps arrived (delay avg 39 ms, max 111 ms). Only the newest decoded picture of a batch is shown, so this may be batching; unmeasured: decode and render time. Worth adding timings to the overlay if it shows up in the camera path too.

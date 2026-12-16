@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "pair_window.h"
 
+#include "../platform/common/capture_exclusion.h"
+
 #include <dwmapi.h>
 
 #include <algorithm>
@@ -137,6 +139,7 @@ void show_pair_window(HWND owner, const std::string& uri, PairStatusFn status) {
   g.hwnd = CreateWindowExW(0, kClass, L"PhoneCam - pair phone", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                            CW_USEDEFAULT, CW_USEDEFAULT, 520, 720, owner, nullptr, inst, nullptr);
   if (!g.hwnd) return;
+  phonecam::exclude_from_capture(g.hwnd);  // the QR holds the pairing key: never film it
   BOOL dark = TRUE;
   if (FAILED(DwmSetWindowAttribute(g.hwnd, 20, &dark, sizeof(dark)))) DwmSetWindowAttribute(g.hwnd, 19, &dark, sizeof(dark));
   SetTimer(g.hwnd, kTimer, 500, nullptr);
