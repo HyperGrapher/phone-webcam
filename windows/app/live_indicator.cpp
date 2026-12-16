@@ -10,6 +10,8 @@ namespace {
 
 constexpr wchar_t kClass[] = L"PhoneCamLiveIndicator";
 HWND g_hwnd = nullptr;
+IRect g_area{};
+bool g_unsupported = false;  // capture exclusion failed once: never flash the label again
 
 LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
@@ -42,7 +44,16 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 bool show_live_indicator(const IRect& area) {
-  hide_live_indicator();
+  if (g_unsupported) return false;
+  // Called every poll while live: only touch the window when the target area really changed, so it never
+  // flickers (it used to be destroyed and recreated each time).
+  if (g_hwnd) {
+    if (area == g_area) return true;
+    g_area = area;
+    SetWindowPos(g_hwnd, HWND_TOPMOST, area.left + (area.width() - 190) / 2, area.top + 6, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    return true;
+  }
+  g_area = area;
   HINSTANCE inst = GetModuleHandleW(nullptr);
   WNDCLASSW wc{};
   wc.lpfnWndProc = Proc;
@@ -60,6 +71,7 @@ bool show_live_indicator(const IRect& area) {
   if (!exclude_from_capture(g_hwnd)) {  // it would end up in the picture: do not show it
     DestroyWindow(g_hwnd);
     g_hwnd = nullptr;
+    g_unsupported = true;
     return false;
   }
   HRGN round = CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16);
@@ -72,6 +84,7 @@ void hide_live_indicator() {
   if (g_hwnd) {
     DestroyWindow(g_hwnd);
     g_hwnd = nullptr;
+    g_area = IRect{};
   }
 }
 
