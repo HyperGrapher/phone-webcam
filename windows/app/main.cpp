@@ -15,12 +15,14 @@
 #include "../platform/capture/monitors.h"
 #include "../platform/capture/window_capture.h"
 #include "../platform/capture/window_list.h"
+#include "../platform/audio/wasapi_loopback.h"
 #include "command_palette.h"
 #include "live_indicator.h"
 #include "region_picker.h"
 #include "source_spec.h"
 #include "pair_window.h"
 #include "phone_session.h"
+#include "phonecam/core/audio_mixer.h"
 #include "phonecam/core/version.h"
 #include "resource.h"
 #include "settings_store.h"
@@ -52,6 +54,15 @@ constexpr UINT kCmdOptCursor = 1022;
 constexpr UINT kCmdOptFill = 1023;
 constexpr UINT kCmdOptFps15 = 1024;
 constexpr UINT kCmdOptFps30 = 1025;
+constexpr UINT kCmdMicPhone = 1030;
+constexpr UINT kCmdMicPc = 1031;
+constexpr UINT kCmdMicBoth = 1032;
+constexpr UINT kCmdMicMute = 1033;
+constexpr UINT kCmdPhoneVol0 = 1300;  // + index into kVolumes
+constexpr UINT kCmdPcVol0 = 1320;
+constexpr UINT kCmdLoop0 = 1340;      // + 0 = Windows default, 1.. = g_loop_devices[i-1]
+constexpr int kVolumes[] = {0, 25, 50, 75, 100, 125, 150, 200};
+constexpr int kHotkeyMute = 3;         // Ctrl+Alt+M
 constexpr UINT kCmdSrcMonitor0 = 1100;  // + monitor index (up to 16)
 constexpr UINT kCmdSrcWindow0 = 1200;   // + index into g_windows (up to 24)
 constexpr UINT kMsgRunCommand = WM_APP + 3;  // lParam: std::function<void()>* (heap)
@@ -71,6 +82,7 @@ phonecam::SourceSpec g_source;           // current source (UI thread)
 phonecam::SourceSpec g_last_desktop;     // what the hotkey returns to
 std::vector<phonecam::WindowEntry> g_windows;  // snapshot taken when the menu opened
 std::wstring g_source_problem;
+std::vector<phonecam::AudioEndpoint> g_loop_devices;  // snapshot taken when the menu opened
 HICON g_icon_normal = nullptr, g_icon_live = nullptr;
 bool g_manual = false;          // connected by typed address instead of automatic search
 
@@ -87,6 +99,8 @@ std::wstring Widen(const std::string& s) {
   MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
   return w;
 }
+
+void ApplyMic();
 
 // Starts (or restarts) the session with the stored pairing. The preview window stays hidden unless asked.
 bool StartSession(const std::string& manual_host, bool show_preview) {
@@ -110,6 +124,7 @@ bool StartSession(const std::string& manual_host, bool show_preview) {
     PostMessageW(notify, kMsgConnected, 0, reinterpret_cast<LPARAM>(new LinkConnected(c)));
   }, opt);
   g_session.set_source(g_source);
+  ApplyMic();
   return true;
 }
 
@@ -436,6 +451,110 @@ void ToggleSourceHotkey() {
 
 void ChooseOption(UINT cmd);
 
+
+phonecam::MicMode CurrentMode() { return phonecam::mic_mode_from_name(g_settings.mic_mode); }
+
+void ApplyMic() {
+  phonecam::PhoneSession::MicConfig c;
+  c.mode = CurrentMode();
+  c.phone_gain_pct = g_settings.phone_gain_pct;
+  c.pc_gain_pct = g_settings.pc_gain_pct;
+  c.mute = g_settings.mic_mute;
+  c.loopback_id = Widen(g_settings.loopback_id);
+  g_session.set_mic(c);
+}
+
+// True when the meeting probably plays on the very device we capture, which would echo it back to the others.
+bool EchoLikely() {
+  if (CurrentMode() == phonecam::MicMode::Phone) return false;
+  if (g_settings.loopback_id.empty()) return true;  // the Windows default is where meetings play
+  return Widen(g_settings.loopback_id) == phonecam::default_render_id();
+}
+
+void WarnEcho(HWND owner) {
+  MessageBoxW(owner,
+              L"PC sound sends what the chosen output device plays into your microphone.\n\n"
+              L"Careful: if your meeting (Zoom, Meet, Teams...) plays the other people's voices on that same "
+              L"device, they will hear themselves back, which is an echo.\n\n"
+              L"To avoid it, play the meeting on headphones or another output device than the one chosen under "
+              L"\"PC sound from\" in the tray menu (in Windows: Settings > Sound > Volume mixer, or the app's own "
+              L"speaker setting), and choose that other device here only for the music or video you want to share.",
+              L"PhoneCam: echo warning", MB_ICONWARNING);
+}
+
+void SetMicMode(phonecam::MicMode m, HWND owner) {
+  const bool was_pc = CurrentMode() != phonecam::MicMode::Phone;
+  g_settings.mic_mode = phonecam::mic_mode_name(m);
+  g_store.save(g_settings);
+  ApplyMic();
+  if (m != phonecam::MicMode::Phone && !was_pc) WarnEcho(owner);
+}
+
+void ToggleMute() {
+  g_settings.mic_mute = !g_settings.mic_mute;
+  g_store.save(g_settings);
+  ApplyMic();
+  UpdateTipNow();
+}
+
+void SetGain(bool phone, int pct) {
+  (phone ? g_settings.phone_gain_pct : g_settings.pc_gain_pct) = pct;
+  g_store.save(g_settings);
+  ApplyMic();
+}
+
+void SetLoopDevice(std::size_t index) {  // 0 = default
+  if (index == 0) {
+    g_settings.loopback_id.clear();
+    g_settings.loopback_name.clear();
+  } else if (index - 1 < g_loop_devices.size()) {
+    g_settings.loopback_id = Narrow(g_loop_devices[index - 1].id);  // ids are ASCII
+    g_settings.loopback_name = phonecam::to_utf8(g_loop_devices[index - 1].name);
+  }
+  g_store.save(g_settings);
+  ApplyMic();
+}
+
+std::wstring VolumeLabel(const wchar_t* what, int pct) { return std::wstring(what) + L": " + std::to_wstring(pct) + L"%"; }
+
+void AppendMicMenu(HMENU menu) {
+  using phonecam::MicMode;
+  const MicMode mode = CurrentMode();
+  HMENU sub = CreatePopupMenu();
+  AppendMenuW(sub, MF_STRING | (mode == MicMode::Phone ? MF_CHECKED : 0), kCmdMicPhone, L"Phone microphone");
+  AppendMenuW(sub, MF_STRING | (mode == MicMode::PcSound ? MF_CHECKED : 0), kCmdMicPc, L"PC sound only");
+  AppendMenuW(sub, MF_STRING | (mode == MicMode::Both ? MF_CHECKED : 0), kCmdMicBoth, L"Phone microphone + PC sound (mixed)");
+  AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(sub, MF_STRING | (g_settings.mic_mute ? MF_CHECKED : 0), kCmdMicMute, L"Mute microphone   (Ctrl+Alt+M)");
+  AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+  for (int pass = 0; pass < 2; ++pass) {
+    HMENU vol = CreatePopupMenu();
+    const int cur = pass == 0 ? g_settings.phone_gain_pct : g_settings.pc_gain_pct;
+    for (int i = 0; i < 8; ++i) {
+      AppendMenuW(vol, MF_STRING | (cur == kVolumes[i] ? MF_CHECKED : 0), (pass == 0 ? kCmdPhoneVol0 : kCmdPcVol0) + i,
+                  (std::to_wstring(kVolumes[i]) + L"%").c_str());
+    }
+    AppendMenuW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(vol), VolumeLabel(pass == 0 ? L"Phone volume" : L"PC sound volume", cur).c_str());
+  }
+  // The output device whose sound is captured. VB-CABLE is never offered.
+  HMENU dev = CreatePopupMenu();
+  g_loop_devices = phonecam::list_loopback_candidates();
+  AppendMenuW(dev, MF_STRING | (g_settings.loopback_id.empty() ? MF_CHECKED : 0), kCmdLoop0, L"Windows default output");
+  for (std::size_t i = 0; i < g_loop_devices.size() && i < 16; ++i) {
+    AppendMenuW(dev, MF_STRING | (Narrow(g_loop_devices[i].id) == g_settings.loopback_id ? MF_CHECKED : 0),
+                kCmdLoop0 + 1 + static_cast<UINT>(i), g_loop_devices[i].name.c_str());
+  }
+  AppendMenuW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(dev), L"PC sound from");
+  if (EchoLikely()) {
+    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"Echo risk: the meeting may play on this device.");
+    AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"Play the meeting on headphones or another output.");
+  }
+  std::wstring label = std::wstring(L"Microphone source: ") + (mode == MicMode::Phone ? L"phone" : mode == MicMode::PcSound ? L"PC sound" : L"phone + PC") +
+                       (g_settings.mic_mute ? L" (muted)" : L"");
+  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label.c_str());
+}
+
 void StopAll() {
   phonecam::SourceSpec sp = g_source;
   sp.kind = phonecam::SourceKind::Off;
@@ -475,6 +594,10 @@ void ShowCommandMenu() {
                   [] { ChooseOption(kCmdOptCursor); }});
   cmds.push_back({g_source.fill ? L"Desktop picture: fit with bars" : L"Desktop picture: fill (crop)", [] { ChooseOption(kCmdOptFill); }});
   cmds.push_back({g_source.fps == 30 ? L"Desktop 15 fps (saves power)" : L"Desktop 30 fps", [] { ChooseOption(g_source.fps == 30 ? kCmdOptFps15 : kCmdOptFps30); }});
+  cmds.push_back({g_settings.mic_mute ? L"Unmute microphone" : L"Mute microphone", [] { ToggleMute(); }});
+  cmds.push_back({L"Microphone: phone only", [] { SetMicMode(phonecam::MicMode::Phone, g_hwnd); }});
+  cmds.push_back({L"Microphone: PC sound only", [] { SetMicMode(phonecam::MicMode::PcSound, g_hwnd); }});
+  cmds.push_back({L"Microphone: phone + PC sound (both)", [] { SetMicMode(phonecam::MicMode::Both, g_hwnd); }});
   cmds.push_back({L"Show phone preview window", [] { g_session.show_preview(); }});
   cmds.push_back({L"Sound later (+10 ms)", [] { ChangeSync(10, false); }});
   cmds.push_back({L"Sound earlier (-10 ms)", [] { ChangeSync(-10, false); }});
@@ -548,7 +671,7 @@ void AddTrayIcon(HWND hwnd) {
 }
 
 void UpdateTipNow() {
-  const std::wstring tip = L"PhoneCam: " + StatusLine();
+  const std::wstring tip = L"PhoneCam: " + StatusLine() + (g_settings.mic_mute ? L" (mic muted)" : L"");
   if (tip == g_nid.szTip) return;
   wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
   g_nid.uFlags = NIF_TIP;
@@ -566,6 +689,7 @@ void ShowMenu(HWND hwnd) {
   AppendMenuW(menu, MF_STRING, kCmdPair, g_settings.paired() ? L"Pair a new phone..." : L"Pair phone...");
   if (g_settings.paired()) AppendMenuW(menu, MF_STRING, kCmdForget, L"Forget pairing");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMicMenu(menu);
   {
     const auto mic = phonecam::check_mic_setup();
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, MicLine(mic.result.state).c_str());
@@ -598,6 +722,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       AddTrayIcon(hwnd);
       SetTimer(hwnd, kTipTimer, 500, nullptr);
       RegisterHotKey(hwnd, kHotkeyToggle, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
+      RegisterHotKey(hwnd, kHotkeyMute, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
       RegisterHotKey(hwnd, kHotkeyPalette, MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, 'P');
       return 0;
     case WM_TIMER:
@@ -609,6 +734,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HOTKEY:
       if (wp == kHotkeyToggle) ToggleSourceHotkey();
       if (wp == kHotkeyPalette) ShowCommandMenu();
+      if (wp == kHotkeyMute) ToggleMute();
       return 0;
     case kMsgRunCommand: {
       std::unique_ptr<std::function<void()>> fn(reinterpret_cast<std::function<void()>*>(lp));
@@ -644,9 +770,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case kCmdSrcRegion: PickRegion(); break;
         case kCmdStopAll: StopAll(); break;
+        case kCmdMicPhone: SetMicMode(phonecam::MicMode::Phone, hwnd); break;
+        case kCmdMicPc: SetMicMode(phonecam::MicMode::PcSound, hwnd); break;
+        case kCmdMicBoth: SetMicMode(phonecam::MicMode::Both, hwnd); break;
+        case kCmdMicMute: ToggleMute(); break;
         case kCmdOptCursor: case kCmdOptFill: case kCmdOptFps15: case kCmdOptFps30: ChooseOption(LOWORD(wp)); break;
         default:
-          if (LOWORD(wp) >= kCmdSrcMonitor0 && LOWORD(wp) < kCmdSrcMonitor0 + 16) {
+          if (LOWORD(wp) >= kCmdPhoneVol0 && LOWORD(wp) < kCmdPhoneVol0 + 8) {
+            SetGain(true, kVolumes[LOWORD(wp) - kCmdPhoneVol0]);
+          } else if (LOWORD(wp) >= kCmdPcVol0 && LOWORD(wp) < kCmdPcVol0 + 8) {
+            SetGain(false, kVolumes[LOWORD(wp) - kCmdPcVol0]);
+          } else if (LOWORD(wp) >= kCmdLoop0 && LOWORD(wp) < kCmdLoop0 + 17) {
+            SetLoopDevice(LOWORD(wp) - kCmdLoop0);
+          } else if (LOWORD(wp) >= kCmdSrcMonitor0 && LOWORD(wp) < kCmdSrcMonitor0 + 16) {
             phonecam::SourceSpec sp = g_source;
             sp.kind = phonecam::SourceKind::Monitor;
             sp.monitor = LOWORD(wp) - kCmdSrcMonitor0;
@@ -667,6 +803,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       KillTimer(hwnd, kTipTimer);
       UnregisterHotKey(hwnd, kHotkeyToggle);
       UnregisterHotKey(hwnd, kHotkeyPalette);
+      UnregisterHotKey(hwnd, kHotkeyMute);
       phonecam::close_command_palette();
       phonecam::hide_live_indicator();
       phonecam::close_pair_window();

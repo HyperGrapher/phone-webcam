@@ -7,6 +7,7 @@
 #include <propsys.h>
 
 #include "../common/com_ptr.h"
+#include "phonecam/core/audio_mixer.h"
 
 namespace phonecam {
 namespace {
@@ -64,6 +65,26 @@ MicSetupInfo check_mic_setup() {
     }
   }
   return info;
+}
+
+std::vector<AudioEndpoint> list_loopback_candidates() {
+  std::vector<AudioEndpoint> out;
+  for (auto& e : list_audio_endpoints(false)) {
+    if (!is_vb_cable_name(to_utf8(e.name))) out.push_back(std::move(e));
+  }
+  return out;
+}
+
+std::wstring default_render_id() {
+  ComPtr<IMMDeviceEnumerator> en;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.Put())))) return {};
+  ComPtr<IMMDevice> dev;
+  if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.Put()))) return {};
+  LPWSTR id = nullptr;
+  if (FAILED(dev->GetId(&id))) return {};
+  std::wstring r = id;
+  CoTaskMemFree(id);
+  return r;
 }
 
 }  // namespace phonecam

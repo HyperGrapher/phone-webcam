@@ -22,6 +22,11 @@ struct MicSetupInfo {
 /// Looks at the endpoints and decides whether VB-CABLE is installed and renamed.
 MicSetupInfo check_mic_setup();
 
+/// Output devices the PC sound can be captured from: active playback endpoints except VB-CABLE.
+std::vector<AudioEndpoint> list_loopback_candidates();
+/// Endpoint id of the Windows default playback device (where meetings play), empty if none.
+std::wstring default_render_id();
+
 std::string to_utf8(const std::wstring& w);
 
 }  // namespace phonecam

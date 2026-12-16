@@ -14,6 +14,7 @@
 #include <optional>
 
 #include "../platform/link/phone_link.h"
+#include "phonecam/core/audio_mixer.h"
 #include "source_spec.h"
 
 namespace phonecam {
@@ -57,6 +58,22 @@ class PhoneSession {
   void set_source(const SourceSpec& spec);
   SourceStatus source_status();
 
+  /// Microphone mode, volumes, mute and the output device to capture for "PC sound". Live; any thread.
+  struct MicConfig {
+    MicMode mode = MicMode::Phone;
+    int phone_gain_pct = 100;
+    int pc_gain_pct = 100;
+    bool mute = false;
+    std::wstring loopback_id;  // empty = Windows default playback device
+  };
+  void set_mic(const MicConfig& c);
+  struct MicLevels {
+    MixerLevels mix;
+    bool loopback_open = false;
+    std::wstring loopback_problem;  // why PC sound is not captured, when it should be
+  };
+  MicLevels mic_levels();
+
   /// Lip-sync correction in milliseconds (-200..200); positive delays the sound. Live.
   void set_audio_offset(int ms) { audio_offset_ms_ = ms; }
 
@@ -74,6 +91,10 @@ class PhoneSession {
   std::atomic<bool> src_dirty_{false};
   SourceStatus src_status_;
   std::atomic<int> audio_offset_ms_{0};
+  std::mutex mic_mu_;
+  MicConfig mic_cfg_;
+  std::atomic<bool> mic_dirty_{true};
+  MicLevels mic_levels_;
 };
 
 }  // namespace phonecam

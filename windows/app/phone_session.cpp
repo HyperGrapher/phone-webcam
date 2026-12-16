@@ -12,6 +12,8 @@
 
 #include "../platform/common/clock.h"
 #include "../platform/audio/audio_devices.h"
+#include "../platform/audio/wasapi_loopback.h"
+#include "phonecam/core/audio_mixer.h"
 #include "../platform/audio/wasapi_render.h"
 #include "../platform/capture/desktop_capture.h"
 #include "../platform/capture/monitors.h"
@@ -90,6 +92,29 @@ std::wstring audio_line(bool open, const std::wstring& problem, const AudioJitte
   return o.str();
 }
 
+std::wstring bar(float linear) {
+  const int n = static_cast<int>(level_to_bar(linear) * 12.0f + 0.5f);
+  return std::wstring(static_cast<std::size_t>(n), L'\u2588') + std::wstring(static_cast<std::size_t>(12 - n), L'\u2591');
+}
+
+const wchar_t* mode_text(MicMode m) {
+  switch (m) {
+    case MicMode::PcSound: return L"PC sound";
+    case MicMode::Both: return L"phone + PC sound";
+    case MicMode::Phone: break;
+  }
+  return L"phone";
+}
+
+std::wstring meter_line(MicMode mode, bool mute, const MixerLevels& l, const std::wstring& loop_problem) {
+  std::wostringstream o;
+  o << L"mic source: " << mode_text(mode) << (mute ? L" (muted)" : L"") << L"\n";
+  o << L"levels   phone " << bar(l.phone) << L"   PC " << bar(l.pc) << L"   out " << bar(l.out) << (l.limiting ? L" limiting" : L"");
+  if (l.pc_dropped) o << L"   PC audio trimmed " << l.pc_dropped;
+  if (!loop_problem.empty()) o << L"\n" << loop_problem;
+  return o.str();
+}
+
 const wchar_t* problem_text(LinkProblem p) {
   switch (p) {
     case LinkProblem::WrongKey: return L"the phone does not share this PC's key. Pair the phone again.";
@@ -116,7 +141,9 @@ struct Overlay {
       o << L"searching for the paired phone (open the app, tap Start streaming)...\n";
       if (link.problem != LinkProblem::None) o << L"problem: " << problem_text(link.problem) << L"\n";
     }
-    if (link.caps) {
+    if (link.caps && !link.caps->has_video) {
+      o << L"voice only: the phone sends sound, no picture\n";
+    } else if (link.caps) {
       o << L"requested " << link.caps->width << L"x" << link.caps->height << L" @" << link.caps->fps
         << L" fps, " << link.caps->bitrate / 1e6 << L" Mbit/s\n";
     }
@@ -155,6 +182,19 @@ void PhoneSession::set_source(const SourceSpec& spec) {
     pending_src_ = spec;
   }
   src_dirty_ = true;
+}
+
+void PhoneSession::set_mic(const MicConfig& c) {
+  {
+    std::lock_guard<std::mutex> lk(mic_mu_);
+    mic_cfg_ = c;
+  }
+  mic_dirty_ = true;
+}
+
+PhoneSession::MicLevels PhoneSession::mic_levels() {
+  std::lock_guard<std::mutex> lk(status_mu_);
+  return mic_levels_;
 }
 
 SourceStatus PhoneSession::source_status() {
@@ -250,6 +290,11 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
     // Microphone: phone audio -> jitter buffer (the lip-sync delay) -> WASAPI -> "CABLE Input".
     AudioJitterBuffer jitter;
     WasapiRender audio_out;
+    AudioMixer mixer(jitter);
+    WasapiLoopback loopback;
+    MicConfig mic;
+    std::wstring loopback_problem;
+    std::int64_t last_loop_try = -10'000'000;
     std::int64_t last_audio_try = -10'000'000;
     std::wstring audio_problem = L"checking the virtual cable...";
     const bool link_on = ready && config.has_value();
@@ -440,19 +485,51 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
         audio_.target_ms = js.target_ms;
         audio_.underruns = js.underruns;
         audio_.drops = js.drops;
+        mic_levels_.mix = mixer.levels();
+        mic_levels_.loopback_open = loopback.running();
+        mic_levels_.loopback_problem = loopback_problem;
         std::lock_guard<std::mutex> sk(src_mu_);
         src_status_ = SourceStatus{src.kind, src_problem, src_screen};
       }
 
+      // Microphone mix settings, and PC sound capture (loopback) while the mode needs it.
+      if (mic_dirty_.exchange(false)) {
+        std::lock_guard<std::mutex> lk(mic_mu_);
+        mic = mic_cfg_;
+      }
+      const bool pc_wanted = mic.mode != MicMode::Phone && !src_off;
+      {
+        MixerSettings ms;
+        ms.mode = mic.mode;
+        ms.phone_gain_pct = mic.phone_gain_pct;
+        ms.pc_gain_pct = mic.pc_gain_pct;
+        ms.mute = mic.mute || src_off;  // "stop all streams" silences the microphone too
+        mixer.set(ms);
+      }
+      if (!pc_wanted) {
+        if (loopback.running()) loopback.close();
+        loopback_problem.clear();
+      } else if ((!loopback.running() || loopback.failed() || loopback.endpoint_id() != mic.loopback_id) &&
+                 now - last_loop_try > 1'500'000) {
+        last_loop_try = now;
+        loopback.close();
+        mixer.reset_pc();
+        if (loopback.open(mic.loopback_id, [&mixer](const float* s, std::size_t n) { mixer.push_pc(s, n); })) {
+          loopback_problem.clear();
+        } else {
+          loopback_problem = L"cannot capture the PC sound: " + loopback.error();
+        }
+      }
+
       // Microphone output: (re)open the virtual cable now and then, so installing or renaming it while
       // the app runs just works. Without VB-CABLE the audio is simply not played.
-      if (link_up && (!audio_out.running() || audio_out.failed()) && now - last_audio_try > 3'000'000) {
+      if ((link_up || pc_wanted) && (!audio_out.running() || audio_out.failed()) && now - last_audio_try > 3'000'000) {
         last_audio_try = now;
         if (audio_out.failed()) audio_out.close();
-        const MicSetupInfo mic = check_mic_setup();
-        if (mic.result.state == MicSetup::CableMissing) {
+        const MicSetupInfo mic_info = check_mic_setup();
+        if (mic_info.result.state == MicSetup::CableMissing) {
           audio_problem = L"VB-CABLE is not installed";
-        } else if (!audio_out.open(mic.render_id, &jitter)) {
+        } else if (!audio_out.open(mic_info.render_id, [&mixer](std::int16_t* o, std::size_t n) { mixer.pull(o, n); })) {
           audio_problem = L"cannot open the virtual cable: " + audio_out.error();
         } else {
           audio_problem.clear();
@@ -503,7 +580,8 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
                        ? camera_problem
                        : L"virtual camera: " + std::to_wstring(options.out_width) + L"x" + std::to_wstring(options.out_height) +
                              (consumer ? L", an app is using it" : L", no app is using it")) + L"\n";
-          text += audio_line(audio_out.running(), audio_problem, jitter.stats(), snap);
+          text += audio_line(audio_out.running(), audio_problem, jitter.stats(), snap) + L"\n" +
+                  meter_line(mic.mode, mic.mute, mixer.levels(), loopback_problem);
         } else {
           Overlay ov;
           text = ov.text(widen(snap.host), snap, decoder.hardware(), decoder.error_text(), shown.per_second(now),
@@ -516,7 +594,8 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
                                    std::to_wstring(options.out_height) + L" @" +
                                    std::to_wstring(static_cast<int>(options.out_fps)) +
                                    (consumer ? L", an app is using it" : L", no app is using it"),
-                         audio_line(audio_out.running(), audio_problem, jitter.stats(), snap));
+                         audio_line(audio_out.running(), audio_problem, jitter.stats(), snap) + L"\n" +
+                             meter_line(mic.mode, mic.mute, mixer.levels(), loopback_problem));
         }
         if (!renderer.present(have_frame && (src_desktop || snap.state == LinkState::Connected) ? &last : nullptr,
                               text)) {
@@ -541,6 +620,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
       if (IsWindow(hwnd)) DestroyWindow(hwnd);
     }
     hwnd_ = nullptr;
+    loopback.close();
     audio_out.close();
   }
   if (mf_ok) MFShutdown();

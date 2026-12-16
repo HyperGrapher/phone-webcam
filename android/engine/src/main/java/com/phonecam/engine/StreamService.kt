@@ -38,7 +38,7 @@ class StreamService : Service() {
     private fun startStreaming() {
         val config = PhoneCamEngine.pendingConfig
         // The notification must go up within seconds of startForegroundService().
-        enterForeground(config?.mic == true)
+        enterForeground(config?.video != false, config?.mic == true)
         if (config == null || engine != null) return
         acquireWakeLock()
         val e = StreamEngine(applicationContext, PhoneCamEngine.pairing(applicationContext)) { status ->
@@ -55,7 +55,7 @@ class StreamService : Service() {
         }
     }
 
-    private fun enterForeground(mic: Boolean) {
+    private fun enterForeground(video: Boolean, mic: Boolean) {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(
@@ -63,19 +63,21 @@ class StreamService : Service() {
                     .apply { description = "Shown while the camera or microphone is live" },
             )
         }
-        val notification = buildNotification(mic)
+        val notification = buildNotification(video, mic)
         if (Build.VERSION.SDK_INT >= 29) {
-            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            // Declare only what is really in use: a voice-only stream must not claim the camera.
+            var type = 0
+            if (video) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             if (mic && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                 type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
-            startForeground(NOTIFICATION_ID, notification, type)
+            if (type != 0) startForeground(NOTIFICATION_ID, notification, type) else startForeground(NOTIFICATION_ID, notification)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
 
-    private fun buildNotification(mic: Boolean): Notification {
+    private fun buildNotification(video: Boolean, mic: Boolean): Notification {
         val stop = PendingIntent.getService(
             this, 1, Intent(this, StreamService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -86,7 +88,7 @@ class StreamService : Service() {
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else @Suppress("DEPRECATION") Notification.Builder(this)
         return b.setSmallIcon(R.drawable.ic_stat_phonecam)
             .setContentTitle("PhoneCam is live")
-            .setContentText(if (mic) "Camera and microphone are on" else "Camera is on")
+            .setContentText(if (video && mic) "Camera and microphone are on" else if (video) "Camera is on" else "Microphone is on (voice only)")
             .setOngoing(true)
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())

@@ -9,6 +9,7 @@ namespace phonecam {
 /// The phone's first control frame (debug plaintext mode: {"t":"caps",...}).
 struct PhoneCaps {
   int version = 0;
+  bool has_video = true;  // false for a voice-only stream: no picture will come, width/height are 0
   std::string camera;
   int width = 0;
   int height = 0;
