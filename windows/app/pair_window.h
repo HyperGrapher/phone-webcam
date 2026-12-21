@@ -12,7 +12,8 @@ namespace phonecam {
 using PairStatusFn = std::function<std::wstring()>;
 
 /// Shows (or replaces the contents of) the pair window with a QR code for `uri`.
-void show_pair_window(HWND owner, const std::string& uri, PairStatusFn status);
+/// on_closed runs when the window is closed, by the user or by close_pair_window().
+void show_pair_window(HWND owner, const std::string& uri, PairStatusFn status, std::function<void()> on_closed);
 void close_pair_window();
 
 }  // namespace phonecam

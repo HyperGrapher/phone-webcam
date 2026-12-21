@@ -2,6 +2,7 @@
 #include "phone_link.h"
 
 #include <cstring>
+#include <exception>
 #include <vector>
 
 #include "../common/clock.h"
@@ -228,13 +229,30 @@ bool PhoneLink::run_connection(const std::string& host, std::uint16_t port, cons
     }
     if (want_keyframe) ok = send_ctrl(make_control("keyframe"));
   }
-  // Be polite: tell the phone we are leaving (ignored if the socket is already dead).
-  send_ctrl(R"({"t":"bye"})");
+  if (sock.send_timed_out()) {
+    set_problem(LinkProblem::SendStalled);
+  } else {
+    // Be polite: tell the phone we are leaving (ignored if the socket is already dead).
+    send_ctrl(R"({"t":"bye"})");
+  }
   sock.close();
   return true;
 }
 
 void PhoneLink::run() {
+  // Nothing thrown here (crypto, memory) may end the program: report it and try again.
+  while (!stop_) {
+    try {
+      run_attempts();
+    } catch (const std::exception&) {
+      set_state(LinkState::Searching);
+      set_problem(LinkProblem::Internal);
+      sleep_ms(1000);
+    }
+  }
+}
+
+void PhoneLink::run_attempts() {
   const bool manual = !config_.manual_host.empty();
   std::string last_host = config_.last_host;
   while (!stop_) {

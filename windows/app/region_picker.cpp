@@ -59,9 +59,13 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 1;
     case WM_PAINT: {
       PAINTSTRUCT ps;
-      HDC dc = BeginPaint(hwnd, &ps);
+      HDC screen = BeginPaint(hwnd, &ps);
       RECT c;
       GetClientRect(hwnd, &c);
+      // Draw off screen: the window spans every monitor and repaints on each mouse move.
+      HDC dc = CreateCompatibleDC(screen);
+      HBITMAP buffer = CreateCompatibleBitmap(screen, c.right, c.bottom);
+      HGDIOBJ old_buffer = SelectObject(dc, buffer);
       HBRUSH dark = CreateSolidBrush(RGB(10, 12, 14));
       FillRect(dc, &c, dark);
       DeleteObject(dark);
@@ -94,6 +98,10 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       SelectObject(dc, old);
       DeleteObject(font);
+      BitBlt(screen, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
+      SelectObject(dc, old_buffer);
+      DeleteObject(buffer);
+      DeleteDC(dc);
       EndPaint(hwnd, &ps);
       return 0;
     }
@@ -104,6 +112,8 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 bool pick_region(IRect* out) {
+  static bool active = false;
+  if (active) return false;  // one picker at a time (the menu and hotkeys still work while it is open)
   HINSTANCE inst = GetModuleHandleW(nullptr);
   WNDCLASSW wc{};
   wc.lpfnWndProc = Proc;
@@ -118,18 +128,25 @@ bool pick_region(IRect* out) {
   HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, kClass, L"PhoneCam region", WS_POPUP, x, y, w, h,
                               nullptr, nullptr, inst, nullptr);
   if (!hwnd) return false;
+  active = true;
   SetLayeredWindowAttributes(hwnd, 0, 150, LWA_ALPHA);
   exclude_from_capture(hwnd);
   ShowWindow(hwnd, SW_SHOW);
   SetForegroundWindow(hwnd);
   SetFocus(hwnd);
 
-  MSG msg;
-  while (!g.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+  MSG msg{};
+  while (!g.done) {
+    const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+    if (got <= 0) {
+      if (got == 0) PostQuitMessage(static_cast<int>(msg.wParam));  // the app is quitting: pass it on
+      break;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
   DestroyWindow(hwnd);
+  active = false;
   if (!g.ok) return false;
   const RECT r = current_rect();
   *out = {r.left + g.origin.x, r.top + g.origin.y, r.right + g.origin.x, r.bottom + g.origin.y};

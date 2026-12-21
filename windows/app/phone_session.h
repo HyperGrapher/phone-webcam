@@ -55,7 +55,10 @@ class PhoneSession {
   AudioStatus audio_status();
 
   /// Switches the camera source. Takes effect within a few milliseconds; safe from any thread.
-  void set_source(const SourceSpec& spec);
+  /// Returns the request's generation: a SourceStatus with the same number answers it.
+  std::uint64_t set_source(const SourceSpec& spec);
+  /// Why the graphics side is not working (after repeated failed restarts), else empty.
+  std::wstring graphics_problem();
   SourceStatus source_status();
 
   /// Microphone mode, volumes, mute and the output device to capture for "PC sound". Live; any thread.
@@ -82,6 +85,10 @@ class PhoneSession {
 
   std::thread thread_;
   std::atomic<bool> running_{false};
+  std::atomic<bool> stop_{false};
+  std::atomic<DWORD> thread_id_{0};  // set once the worker has a message queue
+  std::uint64_t generation_ = 0;     // guarded by src_mu_
+  std::wstring graphics_problem_;    // guarded by status_mu_
   std::atomic<HWND> hwnd_{nullptr};
   std::mutex status_mu_;
   LinkSnapshot status_;

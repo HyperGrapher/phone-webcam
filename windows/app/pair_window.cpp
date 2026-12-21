@@ -20,6 +20,7 @@ struct State {
   HWND hwnd = nullptr;
   std::vector<std::vector<bool>> modules;
   PairStatusFn status;
+  std::function<void()> on_closed;
   std::wstring last_status;
 } g;
 
@@ -108,6 +109,10 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       KillTimer(hwnd, kTimer);
       g.hwnd = nullptr;
       g.status = nullptr;
+      if (auto closed = std::move(g.on_closed)) {
+        g.on_closed = nullptr;
+        closed();
+      }
       return 0;
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
@@ -115,12 +120,13 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
-void show_pair_window(HWND owner, const std::string& uri, PairStatusFn status) {
+void show_pair_window(HWND owner, const std::string& uri, PairStatusFn status, std::function<void()> on_closed) {
   qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(uri.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
   g.modules.assign(static_cast<std::size_t>(qr.getSize()), std::vector<bool>(static_cast<std::size_t>(qr.getSize())));
   for (int y = 0; y < qr.getSize(); ++y)
     for (int x = 0; x < qr.getSize(); ++x) g.modules[static_cast<std::size_t>(y)][static_cast<std::size_t>(x)] = qr.getModule(x, y);
   g.status = std::move(status);
+  g.on_closed = std::move(on_closed);
   g.last_status = g.status ? g.status() : L"";
 
   if (g.hwnd) {
