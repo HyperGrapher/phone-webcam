@@ -7,6 +7,7 @@
 #include <objbase.h>
 
 #include <algorithm>
+#include <array>
 #include <iomanip>
 #include <memory>
 #include <sstream>
@@ -74,11 +75,20 @@ bool create_device(ComPtr<ID3D11Device>& dev) {
 
 std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
+// Set when the phone sends audio in a format that is not played.
+std::wstring format_problem(const LinkSnapshot& link) {
+  if (!link.caps || audio_format_supported(*link.caps)) return {};
+  return L"phone audio format not supported: " + std::to_wstring(link.caps->audio_rate) + L" Hz, " +
+         std::to_wstring(link.caps->audio_channels) + L" channels";
+}
+
 std::wstring audio_line(bool open, const std::wstring& problem, const AudioJitterStats& js,
                         const LinkSnapshot& link) {
   std::wostringstream o;
   o << std::fixed << std::setprecision(0);
-  if (!open) {
+  if (const std::wstring unsupported = format_problem(link); !unsupported.empty()) {
+    o << L"microphone: " << unsupported;
+  } else if (!open) {
     o << L"microphone: not playing (" << problem << L")";
   } else if (link.state != LinkState::Connected || link.audio_per_s < 1) {
     o << L"microphone: virtual cable open, waiting for audio";
@@ -101,6 +111,15 @@ const wchar_t* mode_text(MicMode m) {
     case MicMode::Phone: break;
   }
   return L"phone";
+}
+
+bool default_speaker_is_cable() {
+  const std::wstring id = default_render_id();
+  if (id.empty()) return false;
+  for (const auto& e : list_audio_endpoints(false)) {
+    if (e.id == id) return is_vb_cable_name(to_utf8(e.name));
+  }
+  return false;
 }
 
 std::wstring meter_line(MicMode mode, bool mute, const MixerLevels& l, const std::wstring& loop_problem) {
@@ -342,6 +361,10 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
 
     DecodedFrame last;
     bool have_frame = false;
+    // When each access unit arrived, by pts: the decoder may hand out an older picture than the one
+    // just fed to it.
+    std::array<std::pair<std::int64_t, std::int64_t>, 32> arrivals{};  // pts, receive time
+    std::size_t next_arrival = 0;
 
     // Camera source: the phone, or the desktop (monitor, region, window).
     SourceSpec src;
@@ -477,6 +500,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
         AccessUnit au;
         while (link.pop_video(au)) {
           if (src_desktop || !ready) continue;  // the desktop is the camera, or no decoder right now
+          arrivals[next_arrival++ % arrivals.size()] = {au.pts_us, au.recv_us};
           bool accepted = decoder->decode(au.data.data(), au.data.size(), au.pts_us);
           DecodedFrame f;
           auto drain = [&] {
@@ -488,9 +512,14 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
                 new_frame = true;
                 const std::int64_t now = steady_us();
                 last_frame_us = now;
-                recv_screen.add(now, now - au.recv_us);
+                for (const auto& [pts, received] : arrivals) {
+                  if (pts == f.pts_us && received != 0) {
+                    recv_screen.add(now, now - received);
+                    break;
+                  }
+                }
                 if (link.snapshot().clock_ready) {
-                  enc_screen.add(now, now - link.to_pc_us(au.pts_us));
+                  enc_screen.add(now, now - link.to_pc_us(f.pts_us));
                 }
               } else if (res == H264Decoder::Result::Error) {
                 decoder->flush();
@@ -561,6 +590,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
         graphics_problem_ = !ready && rebuild_failures >= 3 ? fatal : std::wstring();
         audio_.device_open = audio_out.running();
         audio_.problem = audio_problem;
+        audio_.format_problem = format_problem(snap);
         audio_.fill_ms = js.fill_ms;
         audio_.target_ms = js.target_ms;
         audio_.underruns = js.underruns;
@@ -594,7 +624,9 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
         last_loop_try = now;
         loopback.close();
         mixer.reset_pc();
-        if (loopback.open(mic.loopback_id, [&mixer](const float* s, std::size_t n) { mixer.push_pc(s, n); })) {
+        if (mic.loopback_id.empty() && default_speaker_is_cable()) {  // it would feed the microphone back into itself
+          loopback_problem = L"Windows' default speaker is the VB-CABLE; pick your real speakers under PC sound from";
+        } else if (loopback.open(mic.loopback_id, [&mixer](const float* s, std::size_t n) { mixer.push_pc(s, n); })) {
           loopback_problem.clear();
         } else {
           loopback_problem = L"cannot capture the PC sound: " + loopback.error();

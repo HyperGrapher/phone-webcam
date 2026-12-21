@@ -21,6 +21,9 @@ struct PhoneCaps {
   int audio_samples = 0;
 };
 
+/// The only audio format the PC plays: 48 kHz mono. True for a stream without audio.
+bool audio_format_supported(const PhoneCaps& caps);
+
 /// Returns nullopt if the text is not a valid caps object (never throws).
 std::optional<PhoneCaps> parse_caps(std::string_view json);
 

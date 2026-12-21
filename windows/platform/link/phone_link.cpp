@@ -114,11 +114,13 @@ void PhoneLink::handle_frame(const Frame& f, std::int64_t now, bool& want_keyfra
       break;
     }
     case FrameType::Audio: {
+      bool playable = true;
       {
         std::lock_guard<std::mutex> lk(mu_);
         audio_rate_.add(now);
+        playable = !caps_ || audio_format_supported(*caps_);  // anything else would play as noise
       }
-      if (audio_sink_ && f.body.size() >= 2) {
+      if (playable && audio_sink_ && f.body.size() >= 2) {
         // s16 little-endian on the wire, and Windows runs on little-endian CPUs.
         std::vector<std::int16_t> pcm(f.body.size() / 2);
         std::memcpy(pcm.data(), f.body.data(), pcm.size() * 2);

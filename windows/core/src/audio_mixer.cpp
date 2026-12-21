@@ -96,7 +96,14 @@ bool is_vb_cable_name(const std::string& name) {
   return l.find("cable") != std::string::npos || l.find("vb-audio") != std::string::npos;
 }
 
-AudioMixer::AudioMixer(AudioJitterBuffer& phone, int rate) : phone_(phone), rate_(rate) {}
+namespace {
+constexpr int kPcCushionMs = 25;  // PC sound held back so that uneven capture packets do not leave gaps
+constexpr int kPcMaxMs = 150;
+}  // namespace
+
+AudioMixer::AudioMixer(AudioJitterBuffer& phone, int rate) : phone_(phone), rate_(rate), pc_(rate, kPcMaxMs, kPcCushionMs) {
+  pc_.set_target_ms(kPcCushionMs);
+}
 
 void AudioMixer::set(const MixerSettings& s) {
   std::lock_guard<std::mutex> lk(mu_);
@@ -114,13 +121,7 @@ MixerSettings AudioMixer::settings() const {
 void AudioMixer::push_pc(const float* samples, std::size_t n) {
   std::lock_guard<std::mutex> lk(mu_);
   if (settings_.mode == MicMode::Phone) return;
-  pc_.insert(pc_.end(), samples, samples + n);
-  const std::size_t max_samples = static_cast<std::size_t>(rate_) * 150 / 1000;  // 150 ms
-  if (pc_.size() > max_samples) {
-    const std::size_t keep = static_cast<std::size_t>(rate_) * 40 / 1000;  // fall back to 40 ms
-    pc_dropped_ += pc_.size() - keep;
-    pc_.erase(pc_.begin(), pc_.end() - static_cast<std::ptrdiff_t>(keep));
-  }
+  pc_.push(samples, n);
 }
 
 void AudioMixer::reset_pc() {
@@ -137,9 +138,7 @@ void AudioMixer::pull(std::int16_t* out, std::size_t n) {
   {
     std::lock_guard<std::mutex> lk(mu_);
     s = settings_;
-    const std::size_t take = std::min(n, pc_.size());
-    for (std::size_t i = 0; i < take; ++i) pc[i] = pc_[i];
-    pc_.erase(pc_.begin(), pc_.begin() + static_cast<std::ptrdiff_t>(take));
+    if (s.mode != MicMode::Phone) pc_.pull(pc.data(), n);
   }
   const bool use_phone = s.mode != MicMode::PcSound, use_pc = s.mode != MicMode::Phone;
   const float gp = static_cast<float>(s.phone_gain_pct) / 100.0f, gc = static_cast<float>(s.pc_gain_pct) / 100.0f;
@@ -170,7 +169,7 @@ MixerLevels AudioMixer::levels() const {
   l.out = out_meter_.level();
   l.limiting = limiting_hold_ > 0;
   std::lock_guard<std::mutex> lk(mu_);
-  l.pc_dropped = pc_dropped_;
+  l.pc_dropped = pc_.discarded();
   return l;
 }
 

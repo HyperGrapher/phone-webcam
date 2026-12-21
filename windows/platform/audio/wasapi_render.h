@@ -29,7 +29,7 @@ class WasapiRender {
   int buffer_ms() const { return buffer_ms_; }
 
  private:
-  void run();
+  void run(HANDLE ready);
 
   std::thread thread_;
   std::atomic<bool> stop_{false};

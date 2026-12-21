@@ -111,7 +111,7 @@ TEST_CASE("mixer: modes, gains, mute") {
   auto run = [&](MixerSettings s) {
     mx.set(s);
     for (int i = 0; i < 10; ++i) jb.push(phone.data(), phone.size());
-    mx.push_pc(pc.data(), pc.size());
+    for (int i = 0; i < 3; ++i) mx.push_pc(pc.data(), pc.size());  // more than the starting cushion
     std::vector<std::int16_t> out(480);
     mx.pull(out.data(), out.size());
     return out;
@@ -157,7 +157,7 @@ TEST_CASE("mixer: loud sum is limited, never wraps") {
   s.mode = MicMode::Both;
   s.pc_gain_pct = 200;
   mx.set(s);
-  std::vector<float> pc(480, 0.9f);
+  std::vector<float> pc(1440, 0.9f);
   mx.push_pc(pc.data(), pc.size());
   std::vector<std::int16_t> out(480);
   mx.pull(out.data(), out.size());
@@ -179,4 +179,31 @@ TEST_CASE("mixer: PC audio queue is bounded, phone mode ignores PC audio") {
   mx.set(s);
   mx.push_pc(pc.data(), pc.size());
   CHECK(mx.levels().pc_dropped == before);  // ignored, not queued
+}
+
+TEST_CASE("mixer: PC sound starts with a cushion and follows a drifting capture clock") {
+  AudioJitterBuffer jb;
+  AudioMixer mx(jb);
+  MixerSettings s;
+  s.mode = MicMode::PcSound;
+  mx.set(s);
+  std::vector<float> in(481, 0.25f);
+  std::vector<std::int16_t> out(480);
+  mx.push_pc(in.data(), 480);
+  mx.pull(out.data(), out.size());
+  CHECK(out[0] == 0);  // 10 ms is less than the cushion
+  double owed = 0;
+  int gaps = 0;
+  mx.push_pc(in.data(), 480);
+  mx.push_pc(in.data(), 480);
+  for (int i = 0; i < 60'000; ++i) {  // ten minutes
+    owed += 480 * 0.0005;              // capture runs 0.05 % fast
+    const auto extra = static_cast<std::size_t>(owed);
+    owed -= static_cast<double>(extra);
+    mx.push_pc(in.data(), 480 + std::min<std::size_t>(extra, 1));
+    mx.pull(out.data(), out.size());
+    if (out[0] == 0) ++gaps;
+  }
+  CHECK(gaps == 0);
+  CHECK(mx.levels().pc_dropped == 0);
 }

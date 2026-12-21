@@ -45,6 +45,7 @@ class PhoneSession {
 
   /// What the microphone path is doing.
   struct AudioStatus {
+    std::wstring format_problem;  // the phone sends audio that cannot be played, else empty
     bool device_open = false;  // writing into the virtual cable
     std::wstring problem;      // why not, when it is not open
     double fill_ms = 0;

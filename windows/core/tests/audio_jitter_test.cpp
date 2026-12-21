@@ -80,3 +80,47 @@ TEST_CASE("target is clamped, reset empties, queue is bounded") {
   b.reset();
   CHECK(b.stats().fill_ms == 0);
 }
+
+namespace {
+// Runs the buffer with 10 ms pulls while the phone delivers `rate` samples per device sample.
+void run(AudioJitterBuffer& b, int blocks, double rate, double& owed) {
+  std::vector<std::int16_t> out(480);
+  for (int i = 0; i < blocks; ++i) {
+    owed += 480 * rate;
+    const auto n = static_cast<std::size_t>(owed);
+    owed -= static_cast<double>(n);
+    push_block(b, 1000, n);
+    b.pull(out.data(), out.size());
+  }
+}
+}  // namespace
+
+TEST_CASE("fill follows a target that changes mid-stream") {
+  AudioJitterBuffer b;
+  b.set_target_ms(60);
+  double owed = 0;
+  for (int i = 0; i < 5; ++i) push_block(b, 1000);  // the first run() block makes it 60 ms
+  run(b, 100, 1.0, owed);
+  const auto held = [&] { return b.stats().fill_ms + 10; };  // fill is read after the pull
+  CHECK(held() == doctest::Approx(60).epsilon(0.1));
+  b.set_target_ms(150);
+  run(b, 200, 1.0, owed);  // 2 s
+  CHECK(held() == doctest::Approx(150).epsilon(0.07));
+  b.set_target_ms(30);
+  run(b, 200, 1.0, owed);
+  CHECK(held() == doctest::Approx(30).epsilon(0.2));
+  CHECK(b.stats().underruns == 0);
+}
+
+TEST_CASE("a phone clock 0.05 % off causes neither gaps nor trims in ten minutes") {
+  for (double rate : {1.0005, 0.9995}) {
+    AudioJitterBuffer b;
+    b.set_target_ms(60);
+    double owed = 0;
+    for (int i = 0; i < 5; ++i) push_block(b, 1000);  // the first run() block makes it 60 ms
+    run(b, 60'000, rate, owed);
+    CHECK(b.stats().underruns == 0);
+    CHECK(b.stats().drops == 0);
+    CHECK(b.stats().fill_ms + 10 == doctest::Approx(60).epsilon(0.15));
+  }
+}

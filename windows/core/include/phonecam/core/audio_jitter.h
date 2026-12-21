@@ -2,12 +2,13 @@
 #pragma once
 // Jitter buffer between the network (10 ms blocks of phone audio, arriving a little unevenly) and the
 // audio device (pulls whatever it needs on its own clock). The buffer is also the audio delay used for
-// lip sync: output starts only once `target_ms` of audio is queued.
+// lip sync: output starts only once `target_ms` of audio is queued, and the fill follows the target
+// while the stream plays (see adaptive_fifo.h).
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <mutex>
-#include <vector>
+
+#include "phonecam/core/adaptive_fifo.h"
 
 namespace phonecam {
 
@@ -35,15 +36,10 @@ class AudioJitterBuffer {
   AudioJitterStats stats() const;
 
  private:
-  std::size_t ms_to_samples(double ms) const { return static_cast<std::size_t>(ms * rate_ / 1000.0); }
-
   const int rate_;
   mutable std::mutex mu_;
-  std::deque<std::int16_t> q_;
+  AdaptiveFifo<std::int16_t> q_;
   int target_ms_ = 60;
-  bool primed_ = false;
-  std::uint64_t underruns_ = 0;
-  std::uint64_t drops_ = 0;
 };
 
 }  // namespace phonecam

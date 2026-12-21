@@ -744,7 +744,9 @@ void ShowMenu(HWND hwnd) {
   AppendMicMenu(menu);
   {
     const auto mic = phonecam::check_mic_setup();
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, MicLine(mic.result.state).c_str());
+    const std::wstring unsupported = g_session.audio_status().format_problem;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                unsupported.empty() ? MicLine(mic.result.state).c_str() : (L"Microphone: " + unsupported).c_str());
     AppendMenuW(menu, MF_STRING, kCmdMicSetup,
                 mic.result.state == phonecam::MicSetup::Ready ? L"Microphone help..." : L"Set up microphone...");
     HMENU sync = CreatePopupMenu();

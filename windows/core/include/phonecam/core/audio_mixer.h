@@ -5,7 +5,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -70,7 +69,7 @@ struct MixerLevels {
   std::uint64_t pc_dropped = 0;      // PC audio discarded because it queued up
 };
 
-/// Reads phone audio from the jitter buffer, PC audio from its own bounded queue, mixes and limits.
+/// Reads phone audio from the jitter buffer, PC audio from its own drift-corrected queue, mixes and limits.
 /// `pull` is called by the render thread; `push_pc` by the loopback thread; settings by the UI thread.
 class AudioMixer {
  public:
@@ -93,8 +92,7 @@ class AudioMixer {
   const int rate_;
   mutable std::mutex mu_;  // guards settings_ and pc_
   MixerSettings settings_;
-  std::deque<float> pc_;
-  std::uint64_t pc_dropped_ = 0;
+  AdaptiveFifo<float> pc_;
   LevelMeter phone_meter_, pc_meter_, out_meter_;
   std::atomic<int> limiting_hold_{0};
   std::vector<std::int16_t> scratch_;
