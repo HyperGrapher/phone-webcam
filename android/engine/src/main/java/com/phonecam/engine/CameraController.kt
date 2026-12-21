@@ -27,6 +27,8 @@ class CameraController(private val context: Context) {
     private var afModes: List<Int> = emptyList()
     private var onReadyCb: () -> Unit = {}
     private var onErrorCb: (String) -> Unit = {}
+    /** The encoder's Surface first, then the preview if there is one. */
+    @Volatile private var targets: List<Surface> = emptyList()
 
     @SuppressLint("MissingPermission") // the UI requests CAMERA before start
     fun open(
@@ -39,6 +41,7 @@ class CameraController(private val context: Context) {
         this.fps = fps
         onReadyCb = onReady
         onErrorCb = onError
+        targets = surfaces
         val t = HandlerThread("phonecam-camera").also { it.start() }
         thread = t
         val h = Handler(t.looper)
@@ -54,7 +57,7 @@ class CameraController(private val context: Context) {
                 override fun onOpened(camera: CameraDevice) {
                     if (closed) { camera.close(); return }
                     device = camera
-                    createSession(surfaces)
+                    createSession(targets)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -76,25 +79,39 @@ class CameraController(private val context: Context) {
 
     private var ranges: List<FpsRange> = emptyList()
 
-    /** Replaces the capture session, e.g. when the preview Surface appears or disappears. */
-    fun updateSurfaces(surfaces: List<Surface>, onError: (String) -> Unit) {
+    /**
+     * Replaces the capture session, e.g. when the preview Surface appears or disappears. [onApplied] runs
+     * once the new session is in place (or cannot be), so a disappearing Surface can be waited for.
+     */
+    fun updateSurfaces(surfaces: List<Surface>, onError: (String) -> Unit, onApplied: () -> Unit) {
         onErrorCb = onError
-        val h = handler ?: return
-        h.post { if (!closed) createSession(surfaces) }
+        targets = surfaces
+        val h = handler
+        if (h == null || !h.post { if (!closed) createSession(surfaces, onApplied) else onApplied() }) onApplied()
     }
 
-    private fun createSession(surfaces: List<Surface>) {
-        val camera = device ?: return
-        val h = handler ?: return
+    private fun createSession(wanted: List<Surface>, onApplied: () -> Unit = {}) {
+        val camera = device
+        val h = handler
+        if (camera == null || h == null) { onApplied(); return } // onOpened will use the latest targets
+        // The preview's Surface may be gone already; the encoder's is ours and stays.
+        val surfaces = wanted.take(1) + wanted.drop(1).filter { it.isValid }
         try { session?.stopRepeating() } catch (_: Exception) { }
         try { session?.close() } catch (_: Exception) { }
         session = null
+        val failed = { reason: String ->
+            if (surfaces.size > 1) createSession(surfaces.take(1), onApplied) // carry on without the preview
+            else {
+                onApplied()
+                if (!closed) onErrorCb(reason)
+            }
+        }
         try {
             // The deprecated overload is the only one on API 26-27; fine on newer too.
             @Suppress("DEPRECATION")
             camera.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
-                    if (closed) { s.close(); return }
+                    if (closed) { s.close(); onApplied(); return }
                     session = s
                     try {
                         val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
@@ -106,18 +123,19 @@ class CameraController(private val context: Context) {
                             req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                         }
                         s.setRepeatingRequest(req.build(), null, h)
+                        onApplied()
                         onReadyCb()
                     } catch (e: Exception) {
-                        onErrorCb("Camera request failed: ${e.message}")
+                        failed("Camera request failed: ${e.message}")
                     }
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    onErrorCb("Camera session configuration failed")
+                    failed("Camera session configuration failed")
                 }
             }, h)
         } catch (e: Exception) {
-            onErrorCb("Camera session failed: ${e.message}")
+            failed("Camera session failed: ${e.message}")
         }
     }
 

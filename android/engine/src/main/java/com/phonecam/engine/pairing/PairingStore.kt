@@ -26,19 +26,25 @@ class PairingStore(context: Context) {
     /** Stable random identity of this phone, created on first use. */
     val phoneId: ByteArray
         @Synchronized get() {
-            prefs.getString("phone_id", null)?.let { return Base64.decode(it, Base64.NO_WRAP) }
-            val id = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            decode(prefs.getString("phone_id", null), ID_SIZE)?.let { return it }
+            val id = ByteArray(ID_SIZE).also { SecureRandom().nextBytes(it) } // first use, or damaged
             prefs.edit().putString("phone_id", Base64.encodeToString(id, Base64.NO_WRAP)).apply()
             return id
         }
 
+    private fun decode(text: String?, size: Int): ByteArray? = try {
+        text?.let { sized(Base64.decode(it, Base64.NO_WRAP), size) }
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
     @Synchronized
     fun load(): Pairing? {
-        val pc = prefs.getString("pc_id", null) ?: return null
+        val pc = decode(prefs.getString("pc_id", null), ID_SIZE) ?: return null // damaged = not paired
         val wrapped = prefs.getString("key", null) ?: return null
         return try {
-            val key = unwrap(Base64.decode(wrapped, Base64.NO_WRAP))
-            Pairing(Base64.decode(pc, Base64.NO_WRAP), key, prefs.getString("pc_name", "") ?: "", phoneId)
+            val key = sized(unwrap(Base64.decode(wrapped, Base64.NO_WRAP)), KEY_SIZE) ?: return null
+            Pairing(pc, key, prefs.getString("pc_name", "") ?: "", phoneId)
         } catch (_: Exception) {
             null // Keystore key lost (for example after a lock screen change): pair again
         }
@@ -85,7 +91,12 @@ class PairingStore(context: Context) {
         return c.doFinal(blob, 12, blob.size - 12)
     }
 
-    private companion object {
-        const val ALIAS = "phonecam_pairing_wrap"
+    internal companion object {
+        private const val ALIAS = "phonecam_pairing_wrap"
+        const val ID_SIZE = 16
+        const val KEY_SIZE = 32
+
+        /** [bytes] if it has exactly [size] bytes, else null. */
+        fun sized(bytes: ByteArray, size: Int): ByteArray? = bytes.takeIf { it.size == size }
     }
 }

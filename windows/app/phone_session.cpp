@@ -173,10 +173,10 @@ struct Overlay {
         o << L"delay     receive -> screen " << recv_screen_avg_ms << L" ms avg, "
           << recv_screen_max_ms << L" max\n";
         if (link.clock_ready) {
-          o << L"          encoder -> screen " << enc_screen_avg_ms << L" ms avg, "
+          o << L"          capture -> screen " << enc_screen_avg_ms << L" ms avg, "
             << enc_screen_max_ms << L" max (network RTT " << link.rtt_us / 1000.0 << L" ms)\n";
         } else {
-          o << L"          encoder -> screen: measuring clock offset...\n";
+          o << L"          capture -> screen: measuring clock offset...\n";
         }
       }
     }

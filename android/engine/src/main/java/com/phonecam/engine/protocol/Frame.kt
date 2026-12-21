@@ -55,28 +55,42 @@ class FrameWriter(private val keys: DirectionKeys) {
     var nextSeq: Long = 0
         private set
 
-    /** Returns wire bytes, or null if the frame would exceed the size limit. Consumes a seq only on success. */
-    fun seal(type: Int, flags: Int, ptsUs: Long, body: ByteArray): ByteArray? {
-        if (body.size > FrameLimits.MAX_LENGTH) return null
+    /** The wire bytes of the last [sealIntoBuffer]; only the first `n` bytes it returned are valid. */
+    var buffer = ByteArray(4096)
+        private set
+
+    private val sealer = Crypto.GcmSealer(keys.key)
+    private val pts = ByteArray(FrameLimits.PTS_SIZE)
+
+    /**
+     * Writes one frame into [buffer] and returns its length, or -1 if it would exceed the size limit.
+     * Consumes a seq only on success.
+     */
+    fun sealIntoBuffer(type: Int, flags: Int, ptsUs: Long, body: ByteArray): Int {
+        if (body.size > FrameLimits.MAX_LENGTH) return -1
         val length = FrameLimits.HEADER_SIZE + FrameLimits.PTS_SIZE + body.size + Crypto.GCM_TAG_SIZE
-        if (length > FrameLimits.MAX_LENGTH) return null
+        if (length > FrameLimits.MAX_LENGTH) return -1
+        val total = FrameLimits.LENGTH_FIELD_SIZE + length
+        // A little spare: some providers want room for a whole block beyond what they write.
+        if (buffer.size < total + 32) buffer = ByteArray(maxOf(total + 32, buffer.size * 2))
 
-        val header = ByteArray(FrameLimits.HEADER_SIZE)
-        header[0] = type.toByte()
-        header[1] = flags.toByte()
-        putLe(header, 4, nextSeq, 8)
-
-        val plain = ByteArray(FrameLimits.PTS_SIZE + body.size)
-        putLe(plain, 0, ptsUs, 8)
-        System.arraycopy(body, 0, plain, FrameLimits.PTS_SIZE, body.size)
-
-        val sealed = Crypto.aes256GcmSeal(keys.key, makeNonce(keys, nextSeq), header, plain)
-        val out = ByteArray(FrameLimits.LENGTH_FIELD_SIZE + length)
-        putLe(out, 0, length.toLong(), 4)
-        System.arraycopy(header, 0, out, FrameLimits.LENGTH_FIELD_SIZE, header.size)
-        System.arraycopy(sealed, 0, out, FrameLimits.LENGTH_FIELD_SIZE + header.size, sealed.size)
+        putLe(buffer, 0, length.toLong(), 4)
+        val h = FrameLimits.LENGTH_FIELD_SIZE
+        buffer[h] = type.toByte()
+        buffer[h + 1] = flags.toByte()
+        buffer[h + 2] = 0
+        buffer[h + 3] = 0
+        putLe(buffer, h + 4, nextSeq, 8)
+        putLe(pts, 0, ptsUs, 8)
+        sealer.seal(makeNonce(keys, nextSeq), buffer, h, FrameLimits.HEADER_SIZE, pts, body, buffer, h + FrameLimits.HEADER_SIZE)
         nextSeq++
-        return out
+        return total
+    }
+
+    /** Returns wire bytes, or null if the frame would exceed the size limit. */
+    fun seal(type: Int, flags: Int, ptsUs: Long, body: ByteArray): ByteArray? {
+        val n = sealIntoBuffer(type, flags, ptsUs, body)
+        return if (n < 0) null else buffer.copyOf(n)
     }
 }
 

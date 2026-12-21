@@ -1,8 +1,13 @@
 package com.phonecam.engine
 
 import android.content.Context
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
 import com.phonecam.engine.net.DiscoveryResponder
@@ -11,6 +16,7 @@ import com.phonecam.engine.pairing.Pairing
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.CountDownLatch
 
 /** Owns capture, encode and network for one streaming run. Frames never cross the JS bridge (D8). */
 class StreamEngine(
@@ -25,7 +31,7 @@ class StreamEngine(
     var statsSink: (StatsSnapshot) -> Unit = {}
 
     private var camera: CameraController? = null
-    private var encoder: VideoEncoder? = null
+    @Volatile private var encoder: VideoEncoder? = null
     private var audio: AudioCapture? = null
     private var server: StreamServer? = null
     private var discovery: DiscoveryResponder? = null
@@ -34,15 +40,23 @@ class StreamEngine(
     private var encoderSurface: Surface? = null
     private var includedPreview: Surface? = null
     @Volatile private var config: StreamConfig? = null
+    @Volatile private var stopRequested = false
+    /** The preview the UI wants right now; applied as soon as there is a camera. */
+    @Volatile private var wantedPreview: Surface? = null
 
     private fun setState(s: EngineState, message: String? = null) {
         state = s
         onStatus(EngineStatus(s, message, localAddress(), config?.port))
     }
 
-    @Synchronized
+    /** Returns at once; the run is set up on the engine thread and reported through the status callback. */
     fun start(cfg: StreamConfig, preview: Surface?) {
-        if (state == EngineState.STARTING || state == EngineState.STREAMING) throw IllegalStateException("Already streaming")
+        wantedPreview = preview
+        handler.post { startNow(cfg) }
+    }
+
+    private fun startNow(cfg: StreamConfig) {
+        if (stopRequested || state == EngineState.STARTING || state == EngineState.STREAMING) return
         config = cfg
         setState(EngineState.STARTING)
         try {
@@ -53,17 +67,20 @@ class StreamEngine(
                     cfg.width, cfg.height, cfg.fps, cfg.bitrate,
                     onFrame = { data, pts, flags -> server?.sendVideo(data, pts, flags) },
                     onError = { fail(it) },
+                    ptsOffsetUs = cameraClockOffsetUs(cfg.cameraId),
                 )
                 enc = e
                 encoder = e
                 val encSurface = e.prepare()
                 encoderSurface = encSurface
                 surfaces += encSurface
-                if (preview != null && preview.isValid) {
-                    surfaces += preview
-                    includedPreview = preview
+                wantedPreview?.takeIf { it.isValid }?.let {
+                    surfaces += it
+                    includedPreview = it
                 }
             }
+            // A stop can arrive during any slow step; its teardown runs right after this returns.
+            if (stopRequested) return
 
             val pair = pairing ?: throw IllegalStateException("Not paired. Scan the QR code shown by PhoneCam on your PC first.")
             val srv = StreamServer(
@@ -72,18 +89,23 @@ class StreamEngine(
                 onClientChanged = { connected -> if (connected) encoder?.requestKeyframe() },
                 onControl = { j -> if (j.optString("t") == "keyframe") encoder?.requestKeyframe() },
                 onError = { fail(it) },
+                onKeyframeNeeded = { encoder?.requestKeyframe() },
+                sendBufferBytes = StreamServer.sendBufferFor(if (cfg.video) cfg.bitrate else 0),
             )
             srv.start()
             server = srv
             startDiscovery(pair, srv.localPort)
+            if (stopRequested) return
 
             if (cfg.mic) {
                 audio = AudioCapture(
                     cfg.noiseSuppressor, cfg.echoCanceler,
                     onBlock = { pcm, pts -> server?.sendAudio(pcm, pts) },
                     onError = { fail(it) },
-                ).also { it.start() }
+                )
+                audio?.start() // assigned first, so teardown releases it even when start() throws
             }
+            if (stopRequested) return
 
             if (enc != null) {
                 enc.start()
@@ -94,9 +116,18 @@ class StreamEngine(
                 onCameraReady()  // voice only: nothing to wait for, the microphone is already running
             }
         } catch (e: Exception) {
-            fail(e.message ?: e.javaClass.simpleName)
-            throw e
+            failNow(e.message ?: e.javaClass.simpleName)
         }
+    }
+
+    private fun cameraClockOffsetUs(cameraId: String): Long = try {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val source = manager.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+        // REALTIME stamps are on the elapsedRealtime clock already; UNKNOWN ones on System.nanoTime.
+        if (source == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME) 0
+        else (SystemClock.elapsedRealtimeNanos() - System.nanoTime()) / 1000
+    } catch (_: Exception) {
+        0 // the encoder falls back to the current time when the result makes no sense
     }
 
     /** Answers the paired PC's discovery broadcasts. Needs the multicast lock: many phones drop broadcasts without it. */
@@ -113,16 +144,27 @@ class StreamEngine(
         }
     }
 
-    /** The UI's preview Surface appeared or went away: rebuild the capture session with or without it. */
-    @Synchronized
-    fun updatePreview(surface: Surface?) {
-        val cam = camera ?: return
-        val enc = encoderSurface ?: return
-        if (state != EngineState.STREAMING) return
-        val want = surface?.takeIf { it.isValid }
-        if (want === includedPreview) return
+    /**
+     * The UI's preview Surface appeared or went away: rebuild the capture session with or without it.
+     * The returned latch opens once the camera no longer uses a Surface that was taken away.
+     */
+    fun updatePreview(surface: Surface?): CountDownLatch {
+        wantedPreview = surface
+        val done = CountDownLatch(1)
+        if (!handler.post { applyPreview(done) }) done.countDown()
+        return done
+    }
+
+    private fun applyPreview(done: CountDownLatch) {
+        val cam = camera
+        val enc = encoderSurface
+        val want = wantedPreview?.takeIf { it.isValid }
+        if (cam == null || enc == null || want === includedPreview) {
+            done.countDown()
+            return
+        }
         includedPreview = want
-        cam.updateSurfaces(listOfNotNull(enc, want)) { fail(it) }
+        cam.updateSurfaces(listOfNotNull(enc, want), { fail(it) }) { done.countDown() }
     }
 
     /** See [PhoneCamEngine.setControl]. */
@@ -136,9 +178,12 @@ class StreamEngine(
     }
 
     private fun onCameraReady() {
-        if (state != EngineState.STARTING) return
-        setState(EngineState.STREAMING)
-        statsThread = Thread({ statsLoop() }, "phonecam-stats").also { it.start() }
+        handler.post {
+            if (stopRequested || state != EngineState.STARTING) return@post
+            setState(EngineState.STREAMING)
+            statsThread = Thread({ statsLoop() }, "phonecam-stats").also { it.start() }
+            applyPreview(CountDownLatch(1)) // it may have changed while the camera was opening
+        }
     }
 
     private fun statsLoop() {
@@ -154,8 +199,6 @@ class StreamEngine(
             val frames = enc?.framesOut?.get() ?: 0L
             val bytes = enc?.bytesOut?.get() ?: 0L
             val s = server
-            // A video drop asks for a keyframe so the decoder can resume.
-            if (s?.takeKeyframeRequest() == true) enc?.requestKeyframe()
             statsSink(
                 StatsSnapshot(
                     fps = (frames - lastFrames) / dt,
@@ -173,17 +216,26 @@ class StreamEngine(
         }
     }
 
+    /** A failure reported by the camera, encoder, microphone or server, on whatever thread. */
     private fun fail(message: String) {
+        handler.post { failNow(message) }
+    }
+
+    private fun failNow(message: String) {
+        if (state != EngineState.STARTING && state != EngineState.STREAMING) return
         teardown()
         setState(EngineState.ERROR, message)
     }
 
-    @Synchronized
+    /** Returns at once; also cuts short a start that is still running. */
     fun stop() {
-        // In ERROR the failure path has already torn everything down; keep its message visible.
-        if (state != EngineState.STARTING && state != EngineState.STREAMING) return
-        teardown()
-        setState(EngineState.IDLE)
+        stopRequested = true
+        handler.post {
+            // In ERROR the failure path has already torn everything down; keep its message visible.
+            if (state != EngineState.STARTING && state != EngineState.STREAMING) return@post
+            teardown()
+            setState(EngineState.IDLE)
+        }
     }
 
     private fun teardown() {
@@ -194,6 +246,7 @@ class StreamEngine(
         audio = null
         try { encoder?.stop() } catch (_: Exception) { }
         encoder = null
+        try { encoderSurface?.release() } catch (_: Exception) { }
         encoderSurface = null
         includedPreview = null // the preview Surface belongs to the UI; never released here
         try { server?.stop() } catch (_: Exception) { }
@@ -207,6 +260,11 @@ class StreamEngine(
     }
 
     companion object {
+        // One thread for every run, so an old run is fully torn down before the next one starts.
+        private val handler: Handler by lazy {
+            Handler(HandlerThread("phonecam-engine").also { it.start() }.looper)
+        }
+
         /** First private IPv4 address, preferring Wi-Fi; null when offline. */
         fun localAddress(): String? = try {
             NetworkInterface.getNetworkInterfaces().toList()

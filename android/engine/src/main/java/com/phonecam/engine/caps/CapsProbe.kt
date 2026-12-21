@@ -5,6 +5,7 @@ import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -59,7 +60,10 @@ object CapsProbe {
                 val ch = mgr.getCameraCharacteristics(id)
                 val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@mapNotNull null
                 if (!map.outputFormatsContainsPrivate()) return@mapNotNull null
-                val sizes = (map.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()).map { Dim(it.width, it.height) }
+                // What the camera can feed an encoder; not every phone answers for MediaCodec.
+                val forCodec = map.getOutputSizes(MediaCodec::class.java)
+                val target: Class<*> = if (forCodec.isNullOrEmpty()) SurfaceTexture::class.java else MediaCodec::class.java
+                val sizes = (map.getOutputSizes(target) ?: emptyArray()).map { Dim(it.width, it.height) }
                 if (sizes.isEmpty()) return@mapNotNull null
                 val ae = (ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray())
                     .map { FpsRange(it.lower, it.upper) }
@@ -82,7 +86,7 @@ object CapsProbe {
                     aeRanges = ae,
                     minFrameDurationNs = { d ->
                         try {
-                            map.getOutputMinFrameDuration(SurfaceTexture::class.java, android.util.Size(d.width, d.height))
+                            map.getOutputMinFrameDuration(target, android.util.Size(d.width, d.height))
                                 .takeIf { it > 0 }
                         } catch (e: IllegalArgumentException) {
                             null

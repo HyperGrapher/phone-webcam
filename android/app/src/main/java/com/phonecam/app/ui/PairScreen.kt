@@ -34,8 +34,9 @@ fun PairScreen(onDone: () -> Unit) {
     var pasted by remember { mutableStateOf("") }
 
     fun submit(text: String) {
-        if (PhoneCamEngine.pair(context, text)) onDone()
-        else { failed = true; message = "That is not a PhoneCam pairing code. Show the code from the PC app's Pair phone window." }
+        val error = PhoneCamEngine.pair(context, text)
+        if (error == null) onDone()
+        else { failed = true; message = error }
     }
 
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->

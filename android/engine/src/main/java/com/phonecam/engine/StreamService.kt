@@ -9,8 +9,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 
 /**
@@ -20,17 +23,21 @@ import android.os.PowerManager
 class StreamService : Service() {
     private var engine: StreamEngine? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastStartId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
                 shutdown()
                 return START_NOT_STICKY
             }
             ACTION_START -> startStreaming()
-            else -> stopSelf()
+            else -> stopSelf(startId)
         }
         return START_NOT_STICKY // a dead stream is not silently restarted with a stale config
     }
@@ -40,19 +47,20 @@ class StreamService : Service() {
         // The notification must go up within seconds of startForegroundService().
         enterForeground(config?.video != false, config?.mic == true)
         if (config == null || engine != null) return
-        acquireWakeLock()
-        val e = StreamEngine(applicationContext, PhoneCamEngine.pairing(applicationContext)) { status ->
-            PhoneCamEngine.publish(status)
-            if (status.state == EngineState.ERROR || status.state == EngineState.IDLE) shutdown()
+        acquireLocks()
+        lateinit var e: StreamEngine
+        e = StreamEngine(applicationContext, PhoneCamEngine.pairing(applicationContext)) { status ->
+            // Called on the engine thread. A run that was replaced must not overwrite the new one.
+            val active = PhoneCamEngine.activeEngine
+            if (active === e || active == null) PhoneCamEngine.publish(status)
+            if (status.state == EngineState.ERROR || status.state == EngineState.IDLE) {
+                mainHandler.post { if (engine === e) shutdown() }
+            }
         }
         engine = e
         PhoneCamEngine.activeEngine = e
         e.statsSink = { PhoneCamEngine.publish(it) }
-        try {
-            e.start(config, PhoneCamEngine.previewSurface)
-        } catch (_: Exception) {
-            // StreamEngine already reported the error through the status callback.
-        }
+        e.start(config, PhoneCamEngine.previewSurface)
     }
 
     private fun enterForeground(video: Boolean, mic: Boolean) {
@@ -103,16 +111,29 @@ class StreamService : Service() {
         }
     }
 
+    /** Keeps the Wi-Fi radio out of power saving, which adds tens of milliseconds of delay. */
+    private fun acquireLocks() {
+        acquireWakeLock()
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm.createWifiLock(mode, "phonecam:stream").apply { setReferenceCounted(false); acquire() }
+        } catch (_: Exception) { /* streaming works without it */ }
+    }
+
     private fun shutdown() {
         val e = engine
-        engine = null // before stop(): stop() reports IDLE, which calls back into shutdown()
+        engine = null // the IDLE that stop() reports later must not shut down again
         PhoneCamEngine.activeEngine = null
         e?.stop()
         PhoneCamEngine.publish(null as StatsSnapshot?)
         try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) { }
         wakeLock = null
+        try { wifiLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) { }
+        wifiLock = null
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopSelf(lastStartId) // not if a newer start is already on its way
     }
 
     override fun onDestroy() {

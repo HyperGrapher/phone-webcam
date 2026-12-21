@@ -132,6 +132,7 @@ fun StreamScreen(onBack: () -> Unit, onPair: () -> Unit, vm: StreamViewModel = v
                 if (!ui.voiceOnly) ui.mode?.let { Text("Bitrate ${"%.1f".format(it.bitrate / 1e6)} Mbps · H.264 Baseline", color = Palette.Muted, fontSize = 12.sp) }
 
                 SwitchRow("Send microphone", if (ui.voiceOnly) "Always on in voice-only mode." else null, ui.mic || ui.voiceOnly, !live && !ui.voiceOnly, Palette.Accent) { vm.setMic(it) }
+                if (ui.micRefused && !ui.voiceOnly && live) Text("Mic off: permission refused", color = Palette.Danger)
                 if (pairing == null) {
                     Card(colors = CardDefaults.cardColors(containerColor = Palette.Surface), modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
