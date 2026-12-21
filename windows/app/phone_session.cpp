@@ -279,7 +279,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
       if (!converter.init(device.Get(), options.out_width, options.out_height)) {
         camera_problem = L"virtual camera: could not set up the converter";
       } else if (!camera.open(options.out_width, options.out_height, options.out_fps)) {
-        camera_problem = L"virtual camera: could not create the shared memory (is another PhoneCam running?)";
+        camera_problem = std::wstring(L"virtual camera: ") + camera.error_text();
       }
     }
     const std::int64_t out_interval_us = static_cast<std::int64_t>(1e6 / options.out_fps);

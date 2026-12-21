@@ -13,8 +13,13 @@ What changed from softcam:
   standard sizes; the filter scales (nearest neighbour, letterboxed) when the app picks another size.
   Default without the tray app: 1280x720 at 30 fps.
 - A frame is delivered as soon as it arrives; the last one is repeated if the source is late.
-- The shared objects get an open security descriptor (Everyone, app containers, low integrity) so
-  sandboxed camera hosts can read them.
+- Sample times are stream time. `SetFormat` fixes size and frame rate; top-down RGB24 is accepted.
+- Shared objects: the current user and SYSTEM have full access. Sandboxed programs (app containers, low
+  integrity) can only read the frame mapping, wait on the lock and the "new frame" events, and write the
+  one-byte "I am watching" heartbeat in `PhoneCam/ReceiverMemory`. Neither side trusts the header: sizes
+  are re-checked on every read, and every lock wait is bounded.
+- A second sender is refused while the first one's heartbeat is alive.
+- New frames are signalled through two events (`PhoneCam/Frame0`/`Frame1`), so every video app wakes.
 - The filter lets go of the shared memory when the sender closes or dies, so the tray app can restart.
 - The softcam sender DLL exports are gone; the tray app links the sender code directly
   (`src/sender`, `src/shared`).

@@ -4,29 +4,80 @@
 #include <sddl.h>
 #include <cmath>
 #include <cassert>
+#include <string>
 
 
 namespace pcam {
 
 
-SECURITY_ATTRIBUTES* SharedObjectSecurity()
+namespace {
+
+std::string currentUserSid()
 {
-    static SECURITY_ATTRIBUTES sa = [] {
-        SECURITY_ATTRIBUTES a{};
-        a.nLength = sizeof(a);
-        a.bInheritHandle = FALSE;
-        // DACL: full access for Everyone (WD), ALL APPLICATION PACKAGES (AC) and
-        // ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2).
-        // SACL: low mandatory label so low-integrity processes may write.
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                "D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)",
-                SDDL_REVISION_1, &a.lpSecurityDescriptor, nullptr))
+    std::string sid;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    {
+        return sid;
+    }
+    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD length = 0;
+    if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &length))
+    {
+        LPSTR text = nullptr;
+        if (ConvertSidToStringSidA(reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid, &text))
         {
-            a.lpSecurityDescriptor = nullptr;
+            sid = text;
+            LocalFree(text);
         }
+    }
+    CloseHandle(token);
+    return sid;
+}
+
+SECURITY_ATTRIBUTES buildSecurity(const std::string& user, const char* sandbox_rights,
+                                  bool low_may_modify)
+{
+    SECURITY_ATTRIBUTES a{};
+    a.nLength = sizeof(a);
+    a.bInheritHandle = FALSE;
+    if (user.empty())
+    {
         return a;
-    }();
-    return sa.lpSecurityDescriptor ? &sa : nullptr;
+    }
+    // AC = ALL APPLICATION PACKAGES, S-1-15-2-2 = ALL RESTRICTED APPLICATION PACKAGES.
+    std::string sddl = "D:(A;;GA;;;" + user + ")(A;;GA;;;SY)" +
+                       "(A;;" + sandbox_rights + ";;;AC)(A;;" + sandbox_rights + ";;;S-1-15-2-2)";
+    // Without a label the object counts as medium integrity, so low-integrity processes of the
+    // same user can read it but not write. The low label lifts that where writing is wanted.
+    if (low_may_modify)
+    {
+        sddl += "S:(ML;;NW;;;LW)";
+    }
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            sddl.c_str(), SDDL_REVISION_1, &a.lpSecurityDescriptor, nullptr))
+    {
+        a.lpSecurityDescriptor = nullptr;
+    }
+    return a;
+}
+
+} // namespace
+
+
+SECURITY_ATTRIBUTES* SharedObjectSecurity(SharedObject kind)
+{
+    static const std::string user = currentUserSid();
+    static SECURITY_ATTRIBUTES frame = buildSecurity(user, "GR", false);
+    static SECURITY_ATTRIBUTES receiver = buildSecurity(user, "GRGW", true);
+    static SECURITY_ATTRIBUTES mutex = buildSecurity(user, "0x00100001", true);   // SYNCHRONIZE | MODIFY_STATE
+    static SECURITY_ATTRIBUTES event = buildSecurity(user, "0x00100000", false);  // SYNCHRONIZE
+
+    SECURITY_ATTRIBUTES* sa = kind == SharedObject::FrameMemory ? &frame
+                            : kind == SharedObject::ReceiverMemory ? &receiver
+                            : kind == SharedObject::Mutex ? &mutex
+                            : &event;
+    return sa->lpSecurityDescriptor ? sa : nullptr;
 }
 
 
@@ -91,15 +142,42 @@ void Timer::sleep(float seconds)
 }
 
 
-NamedMutex::NamedMutex(const char* name) :
-    m_handle(CreateMutexA(SharedObjectSecurity(), false, name), closeHandle)
+namespace {
+
+std::shared_ptr<void> ownHandle(HANDLE handle)
 {
-    assert( m_handle.get() != nullptr && "Creating a named mutex failed" );
+    if (!handle)
+    {
+        return nullptr;
+    }
+    return std::shared_ptr<void>(handle, [](void* h) { CloseHandle(h); });
 }
 
-void NamedMutex::lock()
+} // namespace
+
+NamedMutex NamedMutex::create(const char* name)
 {
-    WaitForSingleObject(m_handle.get(), INFINITE);
+    NamedMutex m;
+    m.m_handle = ownHandle(CreateMutexExA(SharedObjectSecurity(SharedObject::Mutex), name, 0,
+                                          SYNCHRONIZE | MUTEX_MODIFY_STATE));
+    return m;
+}
+
+NamedMutex NamedMutex::open(const char* name)
+{
+    NamedMutex m;
+    m.m_handle = ownHandle(OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, name));
+    return m;
+}
+
+bool NamedMutex::lock(unsigned timeout_ms)
+{
+    if (!m_handle)
+    {
+        return false;
+    }
+    const DWORD r = WaitForSingleObject(m_handle.get(), timeout_ms);
+    return r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;
 }
 
 void NamedMutex::unlock()
@@ -110,91 +188,107 @@ void NamedMutex::unlock()
     (void)ret;
 }
 
-void NamedMutex::closeHandle(void* ptr)
+NamedEvent NamedEvent::create(const char* name)
 {
-    if (ptr)
-    {
-        #ifndef NDEBUG
-        // checks for the error of closing still owned mutex
-        bool ret1 = ReleaseMutex(ptr);
-        assert( ret1 == false && "Tried to delete a mutex that is locked" );
-        #endif
+    NamedEvent e;
+    e.m_handle = ownHandle(CreateEventExA(SharedObjectSecurity(SharedObject::Event), name,
+                                          CREATE_EVENT_MANUAL_RESET,
+                                          SYNCHRONIZE | EVENT_MODIFY_STATE));
+    return e;
+}
 
-        bool ret2 = CloseHandle(ptr);
+NamedEvent NamedEvent::open(const char* name)
+{
+    NamedEvent e;
+    e.m_handle = ownHandle(OpenEventA(SYNCHRONIZE, FALSE, name));
+    return e;
+}
 
-        assert( ret2 == true && "CloseHandle() for a mutex failed" );
-        (void)ret2;
-    }
+void NamedEvent::set()
+{
+    if (m_handle) SetEvent(m_handle.get());
+}
+
+void NamedEvent::reset()
+{
+    if (m_handle) ResetEvent(m_handle.get());
+}
+
+bool NamedEvent::wait(unsigned timeout_ms) const
+{
+    return m_handle && WaitForSingleObject(m_handle.get(), timeout_ms) == WAIT_OBJECT_0;
 }
 
 SharedMemory
-SharedMemory::create(const char* name, unsigned long size)
+SharedMemory::create(const char* name, unsigned long size, SharedObject kind)
 {
-    return SharedMemory(name, size);
-}
-
-SharedMemory
-SharedMemory::open(const char* name)
-{
-    return SharedMemory(name);
-}
-
-SharedMemory::SharedMemory(const char* name, unsigned long size)
-{
-    m_handle.reset(
-        CreateFileMappingA(INVALID_HANDLE_VALUE, SharedObjectSecurity(), PAGE_READWRITE, 0, size, name),
+    SharedMemory m;
+    m.m_handle.reset(
+        CreateFileMappingA(INVALID_HANDLE_VALUE, SharedObjectSecurity(kind), PAGE_READWRITE, 0, size, name),
         closeHandle);
-    if (m_handle)
+    if (m.m_handle)
     {
         // A previous sender may have left the mapping alive because a camera filter in another
         // process still holds it. Reuse it when it is large enough; the caller re-initialises it.
         const bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
-        m_address.reset(
-            MapViewOfFile(m_handle.get(), FILE_MAP_WRITE, 0, 0, 0),
+        m.m_address.reset(
+            MapViewOfFile(m.m_handle.get(), FILE_MAP_WRITE, 0, 0, 0),
             unmap);
-        if (m_address)
+        if (m.m_address)
         {
             MEMORY_BASIC_INFORMATION meminfo;
-            if (existed)
+            if (!existed)
             {
-                if (0 < VirtualQuery(m_address.get(), &meminfo, sizeof(meminfo)) &&
-                    meminfo.RegionSize >= size)
-                {
-                    m_size = (unsigned long)meminfo.RegionSize;
-                    return;
-                }
+                m.m_size = size;
+                return m;
             }
-            else
+            if (0 < VirtualQuery(m.m_address.get(), &meminfo, sizeof(meminfo)))
             {
-                m_size = size;
-                return;
+                if (meminfo.RegionSize >= size)
+                {
+                    m.m_size = (unsigned long)meminfo.RegionSize;
+                    return m;
+                }
+                m.m_too_small = true;
             }
         }
     }
-    release();
+    m.release();
+    return m;
 }
 
-SharedMemory::SharedMemory(const char* name)
+SharedMemory
+SharedMemory::openRead(const char* name)
 {
-    m_handle.reset(
-        OpenFileMappingA(FILE_MAP_WRITE, false, name),
-        closeHandle);
-    if (m_handle)
+    return openWith(name, FILE_MAP_READ);
+}
+
+SharedMemory
+SharedMemory::openWrite(const char* name)
+{
+    return openWith(name, FILE_MAP_WRITE);
+}
+
+SharedMemory
+SharedMemory::openWith(const char* name, unsigned long access)
+{
+    SharedMemory m;
+    m.m_handle.reset(OpenFileMappingA(access, false, name), closeHandle);
+    if (m.m_handle)
     {
-        m_address.reset(
-            MapViewOfFile(m_handle.get(), FILE_MAP_WRITE, 0, 0, 0),
-            unmap);
-        if (m_address)
+        m.m_address.reset(MapViewOfFile(m.m_handle.get(), access, 0, 0, 0), unmap);
+        if (m.m_address)
         {
             MEMORY_BASIC_INFORMATION meminfo;
-            if (0 < VirtualQuery(m_address.get(), &meminfo, sizeof(meminfo)))
+            if (0 < VirtualQuery(m.m_address.get(), &meminfo, sizeof(meminfo)))
             {
-                m_size = (unsigned long)meminfo.RegionSize;
-                return;
+                m.m_size = (unsigned long)meminfo.RegionSize;
+                return m;
             }
         }
     }
-    release();
+    m.release();
+    return m;
 }
 
 void

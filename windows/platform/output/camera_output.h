@@ -13,6 +13,8 @@ class CameraOutput {
   bool open(int width, int height, float fps);
   void close();
   bool is_open() const { return camera_ != nullptr; }
+  /// Why the last open() failed, as a sentence for the user.
+  const wchar_t* error_text() const;
   /// A program has the camera open (the filter's heartbeat is alive).
   bool consumer_connected() const;
   /// bgr is width*height*3 bytes, top-down.

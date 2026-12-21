@@ -19,7 +19,9 @@ inline std::size_t dib_size(int width, int height) {
 /// Writes src (top-down, tightly packed BGR24, sw x sh) into dib (bottom-up, dib_stride rows,
 /// dw x dh). Same size: straight flipped copy. Different size: fit inside while keeping the
 /// aspect ratio (nearest neighbour), black bars around it.
-void compose_dib(const std::uint8_t* src, int sw, int sh, std::uint8_t* dib, int dw, int dh);
+/// top_down: the DIB was negotiated with a negative height, so rows are not flipped.
+void compose_dib(const std::uint8_t* src, int sw, int sh, std::uint8_t* dib, int dw, int dh,
+                 bool top_down = false);
 
 /// Draws the "PhoneCam / NO SOURCE" picture into a top-down tightly packed BGR24 buffer.
 void render_no_source(std::uint8_t* bgr_top_down, int w, int h);

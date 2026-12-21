@@ -50,6 +50,10 @@ jobs:
           $p = Start-Process $sender -ArgumentList "--seconds","40" -PassThru -RedirectStandardOutput e2e\sender.log
           Start-Sleep 3
           ffmpeg -hide_banner -y -f dshow -i video="PhoneCam" -frames:v 60 -update 1 e2e\live.png 2>&1 | Tee-Object e2e\live.log
+          # A sandboxed (low-integrity) program must be able to read the frames but never write them.
+          $probe = (Resolve-Path windows\build\win-x64\tools\test-sender\Release\PhoneCamLowIlProbe.exe).Path
+          & $probe
+          if ($LASTEXITCODE -ne 0) { throw "low-integrity access check failed" }
           # 3. A different size than the sender's: the filter must scale.
           ffmpeg -hide_banner -y -f dshow -video_size 640x480 -i video="PhoneCam" -frames:v 30 -update 1 e2e\live640.png 2>&1 | Tee-Object e2e\live640.log
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue

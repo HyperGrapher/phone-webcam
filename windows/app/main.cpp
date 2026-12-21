@@ -819,7 +819,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutex);
-  if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+  if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    MessageBoxW(nullptr, L"PhoneCam is already running. Right-click its icon next to the clock.", L"PhoneCam",
+                MB_ICONINFORMATION | MB_SETFOREGROUND);
+    return 0;
+  }
 
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // audio endpoint queries on the UI thread
   g_settings = g_store.load();
