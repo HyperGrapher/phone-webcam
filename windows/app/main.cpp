@@ -16,6 +16,7 @@
 #include "../platform/capture/window_capture.h"
 #include "../platform/capture/window_list.h"
 #include "../platform/audio/wasapi_loopback.h"
+#include "camera_check.h"
 #include "command_palette.h"
 #include "live_indicator.h"
 #include "region_picker.h"
@@ -47,6 +48,7 @@ constexpr UINT kCmdMicSetup = 1008;
 constexpr UINT kCmdSyncLater = 1009;
 constexpr UINT kCmdSyncEarlier = 1010;
 constexpr UINT kCmdSyncReset = 1011;
+constexpr UINT kCmdCheckCamera = 1012;
 constexpr UINT kCmdSrcPhone = 1020;
 constexpr UINT kCmdSrcRegion = 1021;
 constexpr UINT kCmdStopAll = 1026;
@@ -683,6 +685,9 @@ void UpdateTip() { UpdateTipNow(); }
 void ShowMenu(HWND hwnd) {
   HMENU menu = CreatePopupMenu();
   AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, StatusLine().c_str());
+  AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+              phonecam::camera_installed() ? L"Camera: installed" : L"Camera: NOT installed - run register.cmd");
+  AppendMenuW(menu, MF_STRING, kCmdCheckCamera, L"Check camera...");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendSourceMenu(menu);
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -758,6 +763,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kCmdPreview: g_session.show_preview(); break;
         case kCmdManual: AskManual(hwnd); break;
         case kCmdAuto: StartSession({}, false); break;
+        case kCmdCheckCamera: phonecam::run_camera_check(); break;
         case kCmdMicSetup: MicGuide(hwnd); break;
         case kCmdSyncLater: ChangeSync(10, false); break;
         case kCmdSyncEarlier: ChangeSync(-10, false); break;

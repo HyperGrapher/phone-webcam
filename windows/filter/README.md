@@ -30,5 +30,6 @@ Build (x64 and x86, no vcpkg needed):
     cmake -S windows/filter -B build/filter-x64 -A x64 && cmake --build build/filter-x64 --config Release
     cmake -S windows/filter -B build/filter-x86 -A Win32 && cmake --build build/filter-x86 --config Release
 
-Install with `register.cmd` (asks for administrator rights), remove with `unregister.cmd`.
+Install with `register.cmd` (asks for administrator rights): it copies the DLLs to `Program Files\PhoneCam\filter`
+and registers them there. Remove with `unregister.cmd`. `windows/tools/camera-check` (`PhoneCamCheck.exe`) tests the result.
 Do not copy code from GPL projects (OBS, akvirtualcamera, DroidCam).

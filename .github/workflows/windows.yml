@@ -30,6 +30,12 @@ jobs:
         run: |
           cmake -S windows/filter -B windows/build/filter-x86 -A Win32
           cmake --build windows/build/filter-x86 --config Release
+      - name: Build camera check tool (x64 and x86)
+        run: |
+          cmake -S windows/tools/camera-check -B windows/build/check-x64 -A x64
+          cmake --build windows/build/check-x64 --config Release
+          cmake -S windows/tools/camera-check -B windows/build/check-x86 -A Win32
+          cmake --build windows/build/check-x86 --config Release
       - name: Virtual camera end-to-end test (register, capture with and without a source)
         shell: pwsh
         run: |
@@ -54,6 +60,19 @@ jobs:
           $probe = (Resolve-Path windows\build\win-x64\tools\test-sender\Release\PhoneCamLowIlProbe.exe).Path
           & $probe
           if ($LASTEXITCODE -ne 0) { throw "low-integrity access check failed" }
+          # The check tool, 64 and 32 bit, must see live frames from the sender.
+          foreach ($arch in "x64", "x86") {
+            if ($arch -eq "x86") {
+              Start-Process "$env:SystemRoot\SysWOW64\regsvr32.exe" -ArgumentList "/s","`"$((Resolve-Path windows\build\filter-x86\Release\PhoneCamFilter.dll).Path)`"" -Wait
+            }
+            $check = (Resolve-Path windows\build\check-$arch\Release\PhoneCamCheck.exe).Path
+            Push-Location e2e
+            & $check | Tee-Object check-$arch.log
+            $code = $LASTEXITCODE
+            Pop-Location
+            if ($code -ne 0) { throw "PhoneCamCheck $arch failed: $code" }
+            if (-not (Select-String -Path e2e\check-$arch.log -Pattern 'Picture: live' -Quiet)) { throw "PhoneCamCheck $arch saw no live picture" }
+          }
           # 3. A different size than the sender's: the filter must scale.
           ffmpeg -hide_banner -y -f dshow -video_size 640x480 -i video="PhoneCam" -frames:v 30 -update 1 e2e\live640.png 2>&1 | Tee-Object e2e\live640.log
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
@@ -70,6 +89,7 @@ jobs:
           if ($lv -lt 80) { throw "live picture does not show the test pattern" }
           if (-not (Test-Path e2e\live640.png)) { throw "no capture at 640x480" }
           regsvr32 /u /s $dll
+          Start-Process "$env:SystemRoot\SysWOW64\regsvr32.exe" -ArgumentList "/u","/s","`"$((Resolve-Path windows\build\filter-x86\Release\PhoneCamFilter.dll).Path)`"" -Wait
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -85,8 +105,33 @@ jobs:
           Copy-Item windows/build/filter-x64/Release/PhoneCamFilter.dll dist/PhoneCam/filter/x64/
           Copy-Item windows/build/filter-x86/Release/PhoneCamFilter.dll dist/PhoneCam/filter/x86/
           Copy-Item windows/filter/register.cmd, windows/filter/unregister.cmd dist/PhoneCam/
+          New-Item -ItemType Directory -Force dist/PhoneCam/tools/x86 | Out-Null
+          Copy-Item windows/build/check-x64/Release/PhoneCamCheck.exe dist/PhoneCam/
+          Copy-Item windows/build/check-x86/Release/PhoneCamCheck.exe dist/PhoneCam/tools/x86/
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, windows/filter/LICENSE-softcam dist/PhoneCam/
           Copy-Item windows/tools/fake-phone/fake_phone.py, windows/tools/fake-phone/phonecam_proto.py dist/PhoneCam/
+      - name: register.cmd installs to Program Files (folder name with spaces and parentheses)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $PWD "install test (1)"
+          Copy-Item -Recurse dist/PhoneCam $dir
+          Push-Location $dir
+          cmd /c "register.cmd < nul"
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { throw "register.cmd failed: $code" }
+          # The camera must keep working after the folder is gone.
+          Remove-Item -Recurse -Force $dir
+          foreach ($exe in "dist\PhoneCam\PhoneCamCheck.exe", "dist\PhoneCam\tools\x86\PhoneCamCheck.exe") {
+            $p = Start-Process (Resolve-Path $exe).Path -WorkingDirectory $env:RUNNER_TEMP -NoNewWindow -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$exe failed after register.cmd: $($p.ExitCode)" }
+          }
+          Push-Location dist/PhoneCam
+          cmd /c "unregister.cmd < nul"
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { throw "unregister.cmd failed: $code" }
+          if (Test-Path "$env:ProgramFiles\PhoneCam\filter\x64\PhoneCamFilter.dll") { throw "unregister.cmd left the DLL behind" }
       # The artifact holds the plain files (GitHub zips an artifact once on download). The release job
       # zips them once more only for the release asset, so nobody ever downloads a zip inside a zip.
       - uses: actions/upload-artifact@v4
