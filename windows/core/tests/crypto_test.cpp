@@ -7,7 +7,8 @@ using namespace phonecam;
 using testutil::unhex;
 
 TEST_CASE("HMAC-SHA256 vectors") {
-  for (auto& v : testutil::load("primitives.json")["hmac_sha256"]) {
+  const auto vectors = testutil::load("primitives.json");  // must outlive the loop over its member
+  for (const auto& v : vectors["hmac_sha256"]) {
     auto mac = testutil::crypto().hmac_sha256(unhex(v["key"]), unhex(v["data"]));
     CHECK(Bytes(mac.begin(), mac.end()) == unhex(v["mac"]));
   }
@@ -20,7 +21,8 @@ TEST_CASE("HMAC with empty key and empty data does not crash") {
 }
 
 TEST_CASE("HKDF-SHA256 vectors (RFC 5869 and project)") {
-  for (auto& v : testutil::load("primitives.json")["hkdf_sha256"]) {
+  const auto vectors = testutil::load("primitives.json");  // must outlive the loop over its member
+  for (const auto& v : vectors["hkdf_sha256"]) {
     auto okm = hkdf_sha256(testutil::crypto(), unhex(v["ikm"]), unhex(v["salt"]), unhex(v["info"]),
                            v["length"]);
     CHECK(okm == unhex(v["okm"]));
@@ -29,7 +31,8 @@ TEST_CASE("HKDF-SHA256 vectors (RFC 5869 and project)") {
 }
 
 TEST_CASE("AES-256-GCM vectors") {
-  for (auto& v : testutil::load("primitives.json")["aes_256_gcm"]) {
+  const auto vectors = testutil::load("primitives.json");  // must outlive the loop over its member
+  for (const auto& v : vectors["aes_256_gcm"]) {
     Bytes key = unhex(v["key"]), nonce = unhex(v["nonce"]), aad = unhex(v["aad"]);
     Bytes pt = unhex(v["plaintext"]), ct = unhex(v["ciphertext"]), tag = unhex(v["tag"]);
 
