@@ -81,12 +81,21 @@
   - Proper meters and sliders in a settings window come with M10.
   - **Added to the same PR:** phone-side *Voice only (no camera)* and an optional camera live view. Voice only: `StreamConfig.video = false` starts no camera and no encoder, only the microphone and the encrypted server; the foreground service declares only the microphone type; the `caps` message is `{"video":false,"audio":{...}}` (documented in `protocol/spec.md`; the PC parser accepts it, the overlay says "voice only", the camera shows "no source"). Live view: a switch on the Stream screen, **off by default**; with it off no preview Surface exists, so the camera feeds only the encoder. Voice only, live view and microphone choices are remembered. 51 JVM tests (4 new), 76 core cases.
 
+## Review fixes (M0-M8)
+Fixes for `docs/reviews/review-M0-M8-2026-12-22.md` (PR 12), on `dev`, one commit per step of its fix prompt.
+
+- **Fixed:** C-1, H-1 to H-9, M-1 to M-6, M-8 to M-26, L-1 to L-18, L-20 to L-38, and the secrets-scope part of M-27.
+- **Not fixed:** M-7 (needs a protocol v2; owner decision), the signing-key part of M-27 (owner decision), L-19 (optional; an app entropy in a public repository protects little, and the unprotected key buffers are already wiped).
+- **Differs from the fix prompt:** the new-frame signal (L-10) is a pair of manual-reset events, so several receivers all wake; the converter keeps 3 staging textures and reads without waiting instead of always two frames late (M-4); desktop rotation is done in the capture step (M-16); the Android engine thread lives as long as the process.
+- **Checked here:** core tests (also with ASan and UBSan), MinGW cross-compile of the app and platform code except `window_capture.cpp`, a syntax-only pass over the DirectShow filter, the shared-memory and stalled-phone tests under Wine, Android unit tests, lint and debug build.
+- **Not checked:** anything built with MSVC, the filter and `register.cmd` at run time, and all behaviour on a real Windows PC or phone. `kPhoneVideoExtraLatencyMs` is unchanged: there are no measurements to justify lowering it, although video timestamps are now capture times (M-22).
+- **Versions:** release builds get the workflow's version. A local APK has `versionCode` 900000 so it installs over a CI build; going back to a CI build needs an uninstall (L-31).
+
 ## Next
 - Owner runs the M8 checks (PR description) and the pending M6 checks. Then M9 (phone app completion).
 
 ## Open questions
 - M3 on the S7 Edge: at 1440x1080 the preview showed 17 fps while 30 fps arrived (delay avg 39 ms, max 111 ms). Only the newest decoded picture of a batch is shown, so this may be batching; unmeasured: decode and render time. Worth adding timings to the overlay if it shows up in the camera path too.
-- Windows CI pins no vcpkg baseline yet; add one if vcpkg updates break the build.
 - 60 fps and 2160p: the owner's diagnostics show the S7 Edge camera exposes no AE range above 30 and no 3840x2160 size, so it is correct that they are not offered; closed.
 - Not testable here and a likely source of device surprises: the S7 Edge encoder might reject an explicit Baseline profile (code retries without it), and 1080p60 / 4K30 are offered only if Camera2 and the encoder both report them.
 - The phone only listens (and answers discovery) while its stream is running, so after both restart the user still taps Start streaming on the phone; the PC then connects by itself. Starting the listener without the camera (so the PC can wake it) would be a later improvement; decide with the owner.
