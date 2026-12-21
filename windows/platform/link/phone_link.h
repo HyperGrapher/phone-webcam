@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "phonecam/core/au_queue.h"
 #include "phonecam/core/caps.h"
@@ -99,7 +100,7 @@ class PhoneLink {
   void run_attempts();
   /// One connection, from TCP connect to the end. Returns true if the handshake succeeded.
   bool run_connection(const std::string& host, std::uint16_t port, const std::string& phone_name);
-  void handle_frame(const Frame& f, std::int64_t now_us, bool& want_keyframe);
+  void handle_frame(Frame& f, std::int64_t now_us, bool& want_keyframe);
   void set_state(LinkState s, const std::string& host = {});
   void set_problem(LinkProblem p);
   bool sleep_ms(int ms);  // false when stopping
@@ -108,6 +109,7 @@ class PhoneLink {
   std::function<void(const LinkConnected&)> on_connected_;
   AudioSink audio_sink_;
   std::function<void()> audio_reset_;
+  std::vector<std::int16_t> pcm_;  // link thread: the audio block being handed on
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> keyframe_requested_{false};

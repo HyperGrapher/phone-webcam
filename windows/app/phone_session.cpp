@@ -339,6 +339,8 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
     const std::uint8_t* last_bgr = nullptr;  // last converted picture, valid until the next convert
     std::int64_t last_send_us = 0, last_frame_us = 0, last_consumer_check = 0;
     bool consumer = false;
+    std::int64_t next_slot_us = 0;  // earliest time for the next new picture, so out_fps is not exceeded
+    bool convert_pending = false;   // a picture newer than the last one handed to the converter is waiting
 
     // Microphone: phone audio -> jitter buffer (the lip-sync delay) -> WASAPI -> "CABLE Input".
     AudioJitterBuffer jitter;
@@ -387,6 +389,8 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
       src_off = spec.off();
       if (converter) converter->set_fill(src_desktop && spec.fill);
       have_frame = false;
+      convert_pending = false;
+      if (converter) converter->discard();
       last = DecodedFrame{};
       last_grab = 0;
       if (src_desktop && ready) {
@@ -437,6 +441,7 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
       wcap.reset();
       last = DecodedFrame{};
       have_frame = false;
+      convert_pending = false;
       last_bgr = nullptr;
       converter.reset();
       if (decoder) decoder->shutdown();
@@ -460,7 +465,9 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
     while (!quit && !stop_) {
       HANDLE ev = link_up ? link.video_event() : nullptr;
       const DWORD r = MsgWaitForMultipleObjects(ev ? 1 : 0, ev ? &ev : nullptr, FALSE,
-                                                (camera.is_open() || src_desktop) ? 10 : 100, QS_ALLINPUT);
+                                                // short while a picture is being converted, long when idle
+                                                converter && converter->pending() ? 2 : (consumer || src_desktop) ? 10 : 100,
+                                                QS_ALLINPUT);
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) quit = true;
         TranslateMessage(&msg);
@@ -660,17 +667,24 @@ void PhoneSession::run(std::optional<LinkConfig> config, std::function<void(cons
       if (camera.is_open() && ready) {
         const bool phone_ok =
             have_frame && last_frame_us != 0 && now - last_frame_us < 1'000'000;
+        if (new_frame) convert_pending = true;
         if (consumer && phone_ok) {
-          if (new_frame && now - last_send_us >= out_interval_us / 2) {
-            if (const std::uint8_t* bgr = converter->convert(last)) {
-              last_bgr = bgr;
-              camera.send(bgr);
-              last_send_us = now;
-            }
-          } else if (!new_frame && last_bgr && now - last_send_us >= out_interval_us * 3 / 2) {
+          // Always the newest picture, at most out_fps of them; a quarter frame of slack absorbs jitter.
+          if (convert_pending && now >= next_slot_us - out_interval_us / 4) {
+            if (converter->submit(last)) next_slot_us = std::max(next_slot_us, now - out_interval_us / 4) + out_interval_us;
+            convert_pending = false;
+          }
+          if (const std::uint8_t* bgr = converter->collect()) {
+            last_bgr = bgr;
+            camera.send(bgr);
+            last_send_us = now;
+          } else if (!converter->pending() && !convert_pending && last_bgr &&
+                     now - last_send_us >= out_interval_us * 3 / 2) {
             camera.send(last_bgr);
             last_send_us = now;
           }
+        } else {
+          converter->discard();
         }
       }
 

@@ -3,6 +3,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+
 #include <dxgi.h>
 #include <inspectable.h>
 #include <windows.graphics.capture.interop.h>
@@ -103,7 +105,11 @@ bool WindowCapture::grab(DecodedFrame& out) {
       winrt::com_ptr<ID3D11Texture2D> tex;
       winrt::check_hresult(access->GetInterface(winrt::guid_of<ID3D11Texture2D>(), tex.put_void()));
 
-      const int w = size.Width & ~1, h = size.Height & ~1;
+      // Just after a resize the surface still has its old size: never copy from outside it.
+      D3D11_TEXTURE2D_DESC surface{};
+      tex->GetDesc(&surface);
+      const int w = (std::min)(size.Width, static_cast<int>(surface.Width)) & ~1;
+      const int h = (std::min)(size.Height, static_cast<int>(surface.Height)) & ~1;
       if (w >= 16 && h >= 16) {
         if (!impl_->image || impl_->w != w || impl_->h != h) {
           impl_->image.Reset();

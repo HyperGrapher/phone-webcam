@@ -28,12 +28,22 @@ class DesktopCapture {
  private:
   bool create_duplication();
   bool ensure_textures();
+  bool setup_rotation(int panel_w, int panel_h);
+  bool draw_upright();  // desktop_ (panel orientation) -> work_ (as the user sees it)
 
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> ctx_;
   ComPtr<IDXGIOutputDuplication> dup_;
-  ComPtr<ID3D11Texture2D> desktop_;  // latest desktop image of the captured area
+  ComPtr<ID3D11Texture2D> desktop_;  // latest desktop image of the captured area, panel orientation
   ComPtr<ID3D11Texture2D> work_;     // desktop_ plus cursor, GDI compatible; handed out
+  // Only for rotated monitors.
+  ComPtr<ID3D11VideoContext> vctx_;
+  ComPtr<ID3D11VideoProcessorEnumerator> venum_;
+  ComPtr<ID3D11VideoProcessor> vp_;
+  ComPtr<ID3D11VideoProcessorInputView> in_view_;
+  ComPtr<ID3D11VideoProcessorOutputView> out_view_;
+  int rotation_ = 0;       // clockwise degrees from the panel picture to the desktop
+  int set_up_rotation_ = 0;  // rotation the textures were made for
   int output_ = 0;
   IRect region_;        // requested, monitor-relative; empty = all
   IRect area_;          // effective area inside the monitor

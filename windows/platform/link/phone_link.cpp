@@ -99,16 +99,17 @@ bool PhoneLink::sleep_ms(int ms) {
   return !stop_;
 }
 
-void PhoneLink::handle_frame(const Frame& f, std::int64_t now, bool& want_keyframe) {
+void PhoneLink::handle_frame(Frame& f, std::int64_t now, bool& want_keyframe) {
   switch (f.type) {
     case FrameType::Video: {
       AccessUnit au;
-      au.data = f.body;
+      const auto size = static_cast<std::uint32_t>(f.body.size());
+      au.data = std::move(f.body);
       au.pts_us = f.pts_us;
       au.recv_us = now;
       au.keyframe = (f.flags & kFlagKeyframe) != 0;
       std::lock_guard<std::mutex> lk(mu_);
-      video_rate_.add(now, static_cast<std::uint32_t>(f.body.size()));
+      video_rate_.add(now, size);
       if (queue_.push(std::move(au))) want_keyframe = true;
       SetEvent(event_);
       break;
@@ -122,9 +123,9 @@ void PhoneLink::handle_frame(const Frame& f, std::int64_t now, bool& want_keyfra
       }
       if (playable && audio_sink_ && f.body.size() >= 2) {
         // s16 little-endian on the wire, and Windows runs on little-endian CPUs.
-        std::vector<std::int16_t> pcm(f.body.size() / 2);
-        std::memcpy(pcm.data(), f.body.data(), pcm.size() * 2);
-        audio_sink_(pcm.data(), pcm.size());
+        pcm_.resize(f.body.size() / 2);
+        std::memcpy(pcm_.data(), f.body.data(), pcm_.size() * 2);
+        audio_sink_(pcm_.data(), pcm_.size());
       }
       break;
     }

@@ -33,4 +33,10 @@ struct MonitorRegion {
 };
 std::optional<MonitorRegion> region_on_monitor(IRect dragged, const std::vector<IRect>& monitors, int min_size = 32);
 
+/// Where a rectangle of a rotated monitor lies in the picture Desktop Duplication delivers, which is
+/// in the panel's own orientation. `area` is relative to the monitor as the user sees it, desk_w x
+/// desk_h that monitor's size, rotation the clockwise degrees (0, 90, 180, 270) that turn the panel
+/// picture into what the user sees.
+IRect to_panel(const IRect& area, int desk_w, int desk_h, int rotation);
+
 }  // namespace phonecam

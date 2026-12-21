@@ -56,4 +56,13 @@ std::optional<MonitorRegion> region_on_monitor(IRect d, const std::vector<IRect>
   return std::nullopt;
 }
 
+IRect to_panel(const IRect& a, int desk_w, int desk_h, int rotation) {
+  switch (rotation) {
+    case 90: return {a.top, desk_w - a.right, a.bottom, desk_w - a.left};
+    case 180: return {desk_w - a.right, desk_h - a.bottom, desk_w - a.left, desk_h - a.top};
+    case 270: return {desk_h - a.bottom, a.left, desk_h - a.top, a.right};
+    default: return a;
+  }
+}
+
 }  // namespace phonecam
