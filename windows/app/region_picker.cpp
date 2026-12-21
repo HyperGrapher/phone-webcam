@@ -5,6 +5,7 @@
 #include <string>
 
 #include "../platform/common/capture_exclusion.h"
+#include "dpi.h"
 
 namespace phonecam {
 namespace {
@@ -71,16 +72,19 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       DeleteObject(dark);
       SetBkMode(dc, TRANSPARENT);
       SetTextColor(dc, RGB(232, 234, 237));
-      HFONT font = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-      HGDIOBJ old = SelectObject(dc, font);
-      // The hint sits on the monitor under the mouse, not at the far corner of a multi-monitor desktop.
+      // The window spans every monitor: size the text for the one under the mouse.
       POINT mp;
       GetCursorPos(&mp);
       HMONITOR mon = MonitorFromPoint(mp, MONITOR_DEFAULTTOPRIMARY);
+      const UINT dpi = monitor_dpi(mon);
+      HFONT font = ui_font(22, FW_SEMIBOLD, dpi);
+      HGDIOBJ old = SelectObject(dc, font);
+      // The hint sits on the monitor under the mouse, not at the far corner of a multi-monitor desktop.
       MONITORINFO mi{};
       mi.cbSize = sizeof(mi);
       GetMonitorInfoW(mon, &mi);
-      RECT hint{mi.rcMonitor.left - g.origin.x, mi.rcMonitor.top - g.origin.y + 40, mi.rcMonitor.right - g.origin.x, mi.rcMonitor.top - g.origin.y + 90};
+      RECT hint{mi.rcMonitor.left - g.origin.x, mi.rcMonitor.top - g.origin.y + scaled(40, dpi), mi.rcMonitor.right - g.origin.x,
+                mi.rcMonitor.top - g.origin.y + scaled(90, dpi)};
       DrawTextW(dc, L"Drag to choose the area for the camera. Esc or right-click cancels.", -1, &hint, DT_CENTER | DT_SINGLELINE);
       if (g.dragging || g.ok) {
         const RECT r = current_rect();
@@ -93,7 +97,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         FrameRect(dc, &r2, red);
         DeleteObject(red);
         const std::wstring label = std::to_wstring(r.right - r.left) + L" x " + std::to_wstring(r.bottom - r.top);
-        RECT lr{r.left, (std::max)(0L, r.top - 30), r.left + 200, r.top};
+        RECT lr{r.left, (std::max)(0L, r.top - scaled(30, dpi)), r.left + scaled(200, dpi), r.top};
         DrawTextW(dc, label.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_BOTTOM);
       }
       SelectObject(dc, old);

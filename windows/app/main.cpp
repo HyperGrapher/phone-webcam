@@ -889,7 +889,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   }
 
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // audio endpoint queries on the UI thread
-  g_settings = g_store.load();
+  bool settings_damaged = false;
+  g_settings = g_store.load(&settings_damaged);
   g_options.audio_offset_ms = g_settings.audio_offset_ms;
 
   WNDCLASSW wc{};
@@ -903,6 +904,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, L"PhoneCam", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
   if (!hwnd) return 1;
   ChangeWindowMessageFilterEx(hwnd, g_taskbar_created, MSGFLT_ALLOW, nullptr);  // in case we run elevated
+  if (settings_damaged) {  // once: the next save replaces the damaged file
+    NOTIFYICONDATAW balloon = g_nid;
+    balloon.uFlags = NIF_INFO;
+    balloon.dwInfoFlags = NIIF_WARNING;
+    wcscpy_s(balloon.szInfoTitle, L"PhoneCam settings");
+    wcscpy_s(balloon.szInfo, g_settings.paired()
+                                 ? L"The settings file was damaged. The last good copy is in use."
+                                 : L"The settings file was damaged and there is no good copy. Pair the phone again.");
+    Shell_NotifyIconW(NIM_MODIFY, &balloon);
+  }
 
   // Developer shortcuts: --out 1920x1080 sets the camera size, --phone IP connects to that address
   // (still encrypted: the PC must be paired).

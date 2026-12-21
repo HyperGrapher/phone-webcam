@@ -12,9 +12,11 @@ namespace phonecam {
 class SettingsStore {
  public:
   SettingsStore();
-  /// Never fails: a missing or damaged file gives default (unpaired) settings.
-  Settings load() const;
-  /// Writes via a temporary file so a crash cannot leave half a file.
+  /// Never fails. A damaged or missing file is replaced by the backup of the last good save, else by
+  /// default (unpaired) settings. `damaged`, if given, is set when the file was there but unreadable.
+  Settings load(bool* damaged = nullptr) const;
+  /// Writes via a flushed temporary file so a crash or power cut cannot leave half a file, and keeps
+  /// the previous good file as settings.json.bak.
   bool save(const Settings& s) const;
 
  private:
