@@ -22,7 +22,9 @@ android {
         minSdk = 26
         targetSdk = 36
         // The offset keeps versionCode above the builds made before release.yml existed (Android refuses downgrades).
-        versionCode = 100 + (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        // A local build gets a number above anything CI will reach, so it installs over a CI build.
+        // (Going back to a CI build then needs an uninstall.)
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.let { 100 + it.toInt() } ?: 900_000
         versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.0-local"
     }
 

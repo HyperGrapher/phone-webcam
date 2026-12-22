@@ -14,6 +14,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -38,7 +39,21 @@ class StreamServer(
     private val idleTimeoutMs: Int = 5000,
     /** Phone clock in microseconds, the same clock as the video pts. Injected so JVM tests can run. */
     private val clockUs: () -> Long = { android.os.SystemClock.elapsedRealtimeNanos() / 1000 },
+    /** The send queue dropped video: ask the encoder for a keyframe now. */
+    private val onKeyframeNeeded: () -> Unit = {},
+    /** Kernel send buffer. Kept small so stale video queues where it can be dropped. 0 = system default. */
+    private val sendBufferBytes: Int = 0,
+    /** A connection has this long, in total, to prove who it is. */
+    private val handshakeTimeoutMs: Int = 3000,
 ) {
+    companion object {
+        const val MAX_HANDSHAKES = 3
+
+        /** About 150 ms of video at [bitrate] bits/s, between 64 and 256 KB. */
+        fun sendBufferFor(bitrate: Int): Int = (bitrate / 8 * 0.15).toInt().coerceIn(64 * 1024, 256 * 1024)
+    }
+
+    private val handshaking = AtomicInteger()
     private var server: ServerSocket? = null
     private var acceptThread: Thread? = null
     private val lock = Any()
@@ -65,8 +80,20 @@ class StreamServer(
             val sock = try {
                 s.accept()
             } catch (e: IOException) {
-                if (!stopped) onError("Accept failed: ${e.message}")
-                return
+                if (stopped) return
+                if (s.isClosed) {
+                    onError("Accept failed: ${e.message}")
+                    return
+                }
+                // For example out of file descriptors for a moment: the stream itself is fine.
+                System.err.println("PhoneCam: accept failed, retrying: ${e.message}")
+                try { Thread.sleep(100) } catch (_: InterruptedException) { return }
+                continue
+            }
+            if (handshaking.incrementAndGet() > MAX_HANDSHAKES) {
+                handshaking.decrementAndGet()
+                try { sock.close() } catch (_: IOException) { }
+                continue
             }
             // One thread per connection: a stalled handshake must not block a legitimate PC.
             Thread({ Client(sock).run() }, "phonecam-client").also { it.isDaemon = true; it.start() }
@@ -76,9 +103,6 @@ class StreamServer(
     fun sendVideo(data: ByteArray, ptsUs: Long, flags: Int) { client?.queue?.offer(FrameType.VIDEO, flags, ptsUs, data) }
     fun sendAudio(pcm: ByteArray, ptsUs: Long) { client?.queue?.offer(FrameType.AUDIO, 0, ptsUs, pcm) }
 
-    /** True once after the queue dropped video and wants the encoder to emit a keyframe. */
-    fun takeKeyframeRequest(): Boolean = client?.queue?.takeKeyframeRequest() ?: false
-
     fun stop() {
         stopped = true
         try { server?.close() } catch (_: IOException) { }
@@ -87,15 +111,19 @@ class StreamServer(
     }
 
     private inner class Client(val sock: Socket) {
-        val queue = OutQueue()
+        val queue = OutQueue(onKeyframeNeeded = onKeyframeNeeded)
 
         fun run() {
             var current = false
+            var proving = true // counted in `handshaking`
             try {
                 sock.tcpNoDelay = true
-                sock.soTimeout = idleTimeoutMs
+                if (sendBufferBytes > 0) sock.sendBufferSize = sendBufferBytes
                 val input = sock.getInputStream()
                 val keys = handshake(input) ?: return
+                proving = false
+                handshaking.decrementAndGet()
+                sock.soTimeout = idleTimeoutMs
                 val writer = FrameWriter(keys.send(false))
                 val reader = FrameReader(keys.recv(false))
 
@@ -117,6 +145,7 @@ class StreamServer(
             } catch (_: IOException) {
                 // the PC went away or fell silent; normal
             } finally {
+                if (proving) handshaking.decrementAndGet()
                 close()
                 val wasCurrent = synchronized(lock) { (client === this && current).also { if (it) client = null } }
                 if (wasCurrent) onClientChanged(false)
@@ -127,10 +156,11 @@ class StreamServer(
         private fun handshake(input: InputStream): com.phonecam.engine.protocol.SessionKeys? {
             val nonce = ByteArray(HandshakeSizes.NONCE).also { random.nextBytes(it) }
             val hs = PhoneHandshake(pairKey, phoneId, nonce, expectedPcId)
-            val ack = hs.onHello(readExactly(input, HandshakeSizes.HELLO))
+            val deadline = System.nanoTime() + handshakeTimeoutMs * 1_000_000L
+            val ack = hs.onHello(readExactly(input, HandshakeSizes.HELLO, deadline))
             if (ack.error != null) return null
             sock.getOutputStream().apply { write(ack.output!!); flush() }
-            if (hs.onAuth(readExactly(input, HandshakeSizes.AUTH)).error != null) return null
+            if (hs.onAuth(readExactly(input, HandshakeSizes.AUTH, deadline)).error != null) return null
             return hs.keys
         }
 
@@ -139,9 +169,10 @@ class StreamServer(
                 val out = sock.getOutputStream()
                 while (true) {
                     val item = queue.take() ?: return
-                    val wire = writer.seal(item.type, item.flags, item.ptsUs, item.body) ?: continue
-                    out.write(wire)
-                    bytesSent.addAndGet(wire.size.toLong())
+                    val n = writer.sealIntoBuffer(item.type, item.flags, item.ptsUs, item.body)
+                    if (n < 0) continue
+                    out.write(writer.buffer, 0, n)
+                    bytesSent.addAndGet(n.toLong())
                 }
             } catch (_: IOException) {
             } finally {
@@ -185,10 +216,14 @@ class StreamServer(
         }
     }
 
-    private fun readExactly(input: InputStream, n: Int): ByteArray {
+    /** Reads [n] bytes before [deadlineNs], however slowly they trickle in. */
+    private fun Client.readExactly(input: InputStream, n: Int, deadlineNs: Long): ByteArray {
         val b = ByteArray(n)
         var off = 0
         while (off < n) {
+            val leftMs = (deadlineNs - System.nanoTime()) / 1_000_000
+            if (leftMs <= 0) throw SocketTimeoutException("handshake took too long")
+            sock.soTimeout = leftMs.toInt()
             val r = input.read(b, off, n - off)
             if (r < 0) throw EOFException()
             off += r

@@ -19,6 +19,23 @@ TEST_CASE("compose_dib flips rows and pads to 4 bytes for the same size") {
   CHECK(dib[11] == 2);
 }
 
+TEST_CASE("compose_dib keeps the row order for a top-down target") {
+  const std::uint8_t src[] = {1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4};
+  std::vector<std::uint8_t> dib(dib_size(2, 2), 0xEE);
+  compose_dib(src, 2, 2, dib.data(), 2, 2, true);
+  CHECK(dib[0] == 1);
+  CHECK(dib[8] == 3);
+
+  // Scaled and letterboxed: a 4x2 source into 4x4 lands in rows 1 and 2 from the top.
+  std::vector<std::uint8_t> wide(4 * 2 * 3, 100);
+  for (int i = 0; i < 4 * 3; ++i) wide[static_cast<std::size_t>(i)] = 200;  // top row
+  std::vector<std::uint8_t> out(dib_size(4, 4), 7);
+  compose_dib(wide.data(), 4, 2, out.data(), 4, 4, true);
+  CHECK(out[0] == 0);
+  CHECK(out[dib_stride(4)] == 200);
+  CHECK(out[2 * dib_stride(4)] == 100);
+}
+
 TEST_CASE("compose_dib letterboxes a wider source into a taller target") {
   // 4x2 white source into 4x4: scaled to 4x2, centred vertically, black bars above and below.
   std::vector<std::uint8_t> src(4 * 2 * 3, 255);

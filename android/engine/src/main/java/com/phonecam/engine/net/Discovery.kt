@@ -44,6 +44,8 @@ class DiscoveryResponder(
     private val name: String,
     private val udpPort: Int = Discovery.PORT,
     private val onError: (String) -> Unit = {},
+    /** Replies are spaced at least this far apart (2 a second), however often someone asks. */
+    private val minReplyIntervalMs: Long = 500,
 ) {
     @Volatile private var stopped = false
     private var socket: DatagramSocket? = null
@@ -63,6 +65,7 @@ class DiscoveryResponder(
     private fun loop(s: DatagramSocket) {
         val buf = ByteArray(128)
         val reply = Discovery.buildReply(phoneId, tcpPort, name)
+        var lastReplyNs: Long? = null
         while (!stopped) {
             val p = DatagramPacket(buf, buf.size)
             try {
@@ -75,6 +78,9 @@ class DiscoveryResponder(
             }
             val id = Discovery.parseQuery(buf, p.length) ?: continue
             if (!java.security.MessageDigest.isEqual(id, pcId)) continue
+            val now = System.nanoTime()
+            if (lastReplyNs?.let { now - it < minReplyIntervalMs * 1_000_000 } == true) continue
+            lastReplyNs = now
             try {
                 s.send(DatagramPacket(reply, reply.size, p.address, p.port))
             } catch (_: IOException) { }

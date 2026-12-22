@@ -2,6 +2,7 @@
 #include "phone_link.h"
 
 #include <cstring>
+#include <exception>
 #include <vector>
 
 #include "../common/clock.h"
@@ -98,30 +99,33 @@ bool PhoneLink::sleep_ms(int ms) {
   return !stop_;
 }
 
-void PhoneLink::handle_frame(const Frame& f, std::int64_t now, bool& want_keyframe) {
+void PhoneLink::handle_frame(Frame& f, std::int64_t now, bool& want_keyframe) {
   switch (f.type) {
     case FrameType::Video: {
       AccessUnit au;
-      au.data = f.body;
+      const auto size = static_cast<std::uint32_t>(f.body.size());
+      au.data = std::move(f.body);
       au.pts_us = f.pts_us;
       au.recv_us = now;
       au.keyframe = (f.flags & kFlagKeyframe) != 0;
       std::lock_guard<std::mutex> lk(mu_);
-      video_rate_.add(now, static_cast<std::uint32_t>(f.body.size()));
+      video_rate_.add(now, size);
       if (queue_.push(std::move(au))) want_keyframe = true;
       SetEvent(event_);
       break;
     }
     case FrameType::Audio: {
+      bool playable = true;
       {
         std::lock_guard<std::mutex> lk(mu_);
         audio_rate_.add(now);
+        playable = !caps_ || audio_format_supported(*caps_);  // anything else would play as noise
       }
-      if (audio_sink_ && f.body.size() >= 2) {
+      if (playable && audio_sink_ && f.body.size() >= 2) {
         // s16 little-endian on the wire, and Windows runs on little-endian CPUs.
-        std::vector<std::int16_t> pcm(f.body.size() / 2);
-        std::memcpy(pcm.data(), f.body.data(), pcm.size() * 2);
-        audio_sink_(pcm.data(), pcm.size());
+        pcm_.resize(f.body.size() / 2);
+        std::memcpy(pcm_.data(), f.body.data(), pcm_.size() * 2);
+        audio_sink_(pcm_.data(), pcm_.size());
       }
       break;
     }
@@ -228,13 +232,30 @@ bool PhoneLink::run_connection(const std::string& host, std::uint16_t port, cons
     }
     if (want_keyframe) ok = send_ctrl(make_control("keyframe"));
   }
-  // Be polite: tell the phone we are leaving (ignored if the socket is already dead).
-  send_ctrl(R"({"t":"bye"})");
+  if (sock.send_timed_out()) {
+    set_problem(LinkProblem::SendStalled);
+  } else {
+    // Be polite: tell the phone we are leaving (ignored if the socket is already dead).
+    send_ctrl(R"({"t":"bye"})");
+  }
   sock.close();
   return true;
 }
 
 void PhoneLink::run() {
+  // Nothing thrown here (crypto, memory) may end the program: report it and try again.
+  while (!stop_) {
+    try {
+      run_attempts();
+    } catch (const std::exception&) {
+      set_state(LinkState::Searching);
+      set_problem(LinkProblem::Internal);
+      sleep_ms(1000);
+    }
+  }
+}
+
+void PhoneLink::run_attempts() {
   const bool manual = !config_.manual_host.empty();
   std::string last_host = config_.last_host;
   while (!stop_) {

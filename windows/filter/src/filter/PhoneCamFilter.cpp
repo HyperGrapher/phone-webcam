@@ -7,13 +7,16 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "phonecam/core/image_compose.h"
 
 namespace {
 
-constexpr int kMinDim = 16;
-constexpr int kMaxDim = 4096;
+using pcam::kMaxDim;
+using pcam::kMinDim;
+constexpr float kMinFps = 1.0f;
+constexpr float kMaxFps = 120.0f;
 
 AM_MEDIA_TYPE* allocateMediaType()
 {
@@ -79,6 +82,7 @@ AM_MEDIA_TYPE* makeMediaType(int width, int height, float framerate)
     return amt;
 }
 
+/// Accepts bottom-up (positive height) and top-down (negative height) RGB24. *out_h is positive.
 bool validRgb24(const AM_MEDIA_TYPE* mt, int* out_w, int* out_h)
 {
     if (!mt || mt->majortype != MEDIATYPE_Video || mt->subtype != MEDIASUBTYPE_RGB24 ||
@@ -88,13 +92,21 @@ bool validRgb24(const AM_MEDIA_TYPE* mt, int* out_w, int* out_h)
     }
     const VIDEOINFOHEADER* f = (const VIDEOINFOHEADER*)mt->pbFormat;
     if (f->bmiHeader.biBitCount != 24 || f->bmiHeader.biCompression != BI_RGB ||
-        f->bmiHeader.biHeight <= 0 || f->bmiHeader.biWidth < kMinDim || f->bmiHeader.biWidth > kMaxDim ||
-        f->bmiHeader.biHeight < kMinDim || f->bmiHeader.biHeight > kMaxDim)
+        f->bmiHeader.biWidth < kMinDim || f->bmiHeader.biWidth > kMaxDim ||
+        f->bmiHeader.biHeight == INT_MIN || std::abs(f->bmiHeader.biHeight) < kMinDim ||
+        std::abs(f->bmiHeader.biHeight) > kMaxDim)
     {
         return false;
     }
-    *out_w = f->bmiHeader.biWidth;
-    *out_h = f->bmiHeader.biHeight;
+    const int w = f->bmiHeader.biWidth;
+    const int h = std::abs(f->bmiHeader.biHeight);
+    // biSizeImage may be 0 for BI_RGB; anything else must hold the whole padded picture.
+    if (f->bmiHeader.biSizeImage != 0 && f->bmiHeader.biSizeImage < phonecam::dib_size(w, h))
+    {
+        return false;
+    }
+    *out_w = w;
+    *out_h = h;
     return true;
 }
 
@@ -124,11 +136,11 @@ PhoneCamFilter::PhoneCamFilter(LPUNKNOWN lpunk, const GUID& clsid, HRESULT* phr)
     // The tray app (sender) may already be running: use its configured format as the preferred one.
     int w = 0, h = 0;
     float fps = 0;
-    if (FrameBuffer::peekFormat(&w, &h, &fps) && w >= kMinDim && h >= kMinDim)
+    if (FrameBuffer::peekFormat(&w, &h, &fps) && w <= kMaxDim && h <= kMaxDim)
     {
         m_pref_width = w;
         m_pref_height = h;
-        if (fps >= 1.0f && fps <= 120.0f)
+        if (fps >= kMinFps && fps <= kMaxFps)
         {
             m_framerate = fps;
         }
@@ -151,6 +163,10 @@ std::vector<std::pair<int, int>> PhoneCamFilter::sizes() const
     CAutoLock lock(&m_critsec);
     std::vector<std::pair<int, int>> v;
     v.emplace_back(m_pref_width, m_pref_height);
+    if (m_chosen)
+    {
+        return v;
+    }
     for (const auto& s : kStandardSizes)
     {
         if (std::find(v.begin(), v.end(), s) == v.end())
@@ -161,42 +177,50 @@ std::vector<std::pair<int, int>> PhoneCamFilter::sizes() const
     return v;
 }
 
-bool PhoneCamFilter::acceptable(int width, int height) const
+float PhoneCamFilter::framerate() const
 {
-    return width >= kMinDim && width <= kMaxDim && height >= kMinDim && height <= kMaxDim;
+    CAutoLock lock(&m_critsec);
+    return m_framerate;
+}
+
+bool PhoneCamFilter::offers(int width, int height) const
+{
+    CAutoLock lock(&m_critsec);
+    return !m_chosen || (width == m_pref_width && height == m_pref_height);
+}
+
+void PhoneCamFilter::choose(int width, int height, float fps)
+{
+    CAutoLock lock(&m_critsec);
+    m_pref_width = width;
+    m_pref_height = height;
+    if (fps > 0.0f)
+    {
+        m_framerate = (std::max)(kMinFps, (std::min)(kMaxFps, fps));
+    }
+    m_chosen = true;
+}
+
+bool PhoneCamFilter::streamTime(REFERENCE_TIME* out)
+{
+    CRefTime time;
+    if (m_State != State_Running || FAILED(StreamTime(time)))
+    {
+        return false;
+    }
+    *out = time;
+    return true;
 }
 
 HRESULT PhoneCamFilter::SetFormat(AM_MEDIA_TYPE* mt)
 {
-    if (!mt)
-    {
-        return E_POINTER;
-    }
-    int w = 0, h = 0;
-    if (!validRgb24(mt, &w, &h))
-    {
-        return VFW_E_INVALIDMEDIATYPE;
-    }
-    CAutoLock lock(&m_critsec);
-    m_pref_width = w;
-    m_pref_height = h;
-    return S_OK;
+    // The one pin does the work: it knows whether it is connected.
+    return static_cast<PhoneCamStream*>(GetPin(0))->SetFormat(mt);
 }
 
 HRESULT PhoneCamFilter::GetFormat(AM_MEDIA_TYPE** out_pmt)
 {
-    if (!out_pmt)
-    {
-        return E_POINTER;
-    }
-    const auto s = sizes().front();
-    AM_MEDIA_TYPE* mt = makeMediaType(s.first, s.second, m_framerate);
-    if (!mt)
-    {
-        return E_OUTOFMEMORY;
-    }
-    *out_pmt = mt;
-    return S_OK;
+    return static_cast<PhoneCamStream*>(GetPin(0))->GetFormat(out_pmt);
 }
 
 HRESULT PhoneCamFilter::GetNumberOfCapabilities(int* out_count, int* out_size)
@@ -223,7 +247,7 @@ HRESULT PhoneCamFilter::GetStreamCaps(int index, AM_MEDIA_TYPE** out_pmt, BYTE* 
     }
     const int w = list[(size_t)index].first;
     const int h = list[(size_t)index].second;
-    AM_MEDIA_TYPE* mt = makeMediaType(w, h, m_framerate);
+    AM_MEDIA_TYPE* mt = makeMediaType(w, h, framerate());
     if (!mt)
     {
         return E_OUTOFMEMORY;
@@ -258,9 +282,6 @@ HRESULT PhoneCamFilter::GetStreamCaps(int index, AM_MEDIA_TYPE** out_pmt, BYTE* 
 PhoneCamStream::PhoneCamStream(HRESULT* phr, PhoneCamFilter* pParent, LPCWSTR pPinName) :
     CSourceStream(NAME("PhoneCam Stream"), phr, pParent, pPinName)
 {
-    // Do not keep the shared frame buffer open while idle: a sender that restarts must be able to
-    // create it again. The streaming thread opens it on demand.
-    m_fb.release();
 }
 
 PhoneCamStream::~PhoneCamStream()
@@ -318,24 +339,36 @@ void PhoneCamStream::pollSource(int dw, int dh)
     {
         return;
     }
-    const int sw = m_fb.width();
-    const int sh = m_fb.height();
-    if (sw <= 0 || sh <= 0)
+    int sw = 0, sh = 0;
+    if (!m_fb.format(&sw, &sh))    // only sizes up to kMaxDim that fit the mapping
     {
         return;
     }
-    m_src.resize((size_t)3 * (size_t)sw * (size_t)sh);
-    int w = 0, h = 0;
-    uint64_t c = 0;
-    if (!m_fb.snapshot(m_src.data(), m_src.size(), &w, &h, &c) || w != sw || h != sh)
+    try
     {
-        return;  // the sender changed format between the calls; try again on the next poll
+        m_src.resize((size_t)3 * (size_t)sw * (size_t)sh);
+        m_dib.resize(phonecam::dib_size(dw, dh));
+        int w = 0, h = 0;
+        uint64_t c = 0;
+        if (!m_fb.snapshot(m_src.data(), m_src.size(), &w, &h, &c) || w != sw || h != sh)
+        {
+            return;  // the sender changed format between the calls; try again on the next poll
+        }
+        m_last_counter = c;
+        m_since_new.reset();
+        phonecam::compose_dib(m_src.data(), w, h, m_dib.data(), dw, dh, topDown());
+        m_have_picture = true;
     }
-    m_last_counter = c;
-    m_since_new.reset();
-    m_dib.resize(phonecam::dib_size(dw, dh));
-    phonecam::compose_dib(m_src.data(), w, h, m_dib.data(), dw, dh);
-    m_have_picture = true;
+    catch (const std::bad_alloc&)
+    {
+        m_have_picture = false;    // never let an exception out into the host program
+    }
+}
+
+bool PhoneCamStream::topDown() const
+{
+    const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)m_mt.Format();
+    return vih && vih->bmiHeader.biHeight < 0;
 }
 
 bool PhoneCamStream::waitForPicture(int dw, int dh)
@@ -347,17 +380,20 @@ bool PhoneCamStream::waitForPicture(int dw, int dh)
         pollSource(dw, dh);
         const float since = m_since_delivery.get();
         const bool fresh = m_have_picture && m_since_new.get() < 1.0f;
-        if (!fresh)
+        const bool is_new = fresh && m_last_counter != seen;
+        // When to give up waiting: no source = steady pace; a new frame = deliver as soon as
+        // it arrives; a late source = repeat the last picture.
+        const float deadline = !fresh ? interval : (is_new ? 0.4f * interval : 1.5f * interval);
+        if (since >= deadline) { break; }
+        const unsigned wait_ms = (std::max)(1u, (unsigned)((deadline - since) * 1000.0f));
+        if (m_fb && !is_new)
         {
-            if (since >= interval) { break; }          // no source: steady pace
+            m_fb.waitForFrame(m_last_counter, wait_ms);
         }
         else
         {
-            const bool is_new = m_last_counter != seen;
-            if (is_new && since >= 0.4f * interval) { break; }  // deliver as soon as a frame arrives
-            if (since >= 1.5f * interval) { break; }            // late: repeat the last picture
+            Sleep(wait_ms);
         }
-        Timer::sleep(0.001f);
     }
     m_since_delivery.reset();
     return m_have_picture && m_since_new.get() < 1.0f;
@@ -389,12 +425,14 @@ HRESULT PhoneCamStream::FillBuffer(IMediaSample* pms)
     }
     else
     {
-        if (m_nosource.size() != need || m_nosource_w != dw || m_nosource_h != dh)
+        if (m_nosource.size() != need || m_nosource_w != dw || m_nosource_h != dh ||
+            m_nosource_top_down != topDown())
         {
             std::vector<std::uint8_t> top_down((size_t)3 * (size_t)dw * (size_t)dh);
             phonecam::render_no_source(top_down.data(), dw, dh);
             m_nosource.assign(need, 0);
-            phonecam::compose_dib(top_down.data(), dw, dh, m_nosource.data(), dw, dh);
+            phonecam::compose_dib(top_down.data(), dw, dh, m_nosource.data(), dw, dh, topDown());
+            m_nosource_top_down = topDown();
             m_nosource_w = dw;
             m_nosource_h = dh;
         }
@@ -402,11 +440,15 @@ HRESULT PhoneCamStream::FillBuffer(IMediaSample* pms)
     }
     pms->SetActualDataLength((long)need);
 
-    // Time stamps follow the wall clock since the stream started.
-    const REFERENCE_TIME now = (REFERENCE_TIME)(m_clock.get() * 10000000.0);
+    // Time stamps are stream time (reference clock minus the graph's start time); without a
+    // running reference clock, the time since the thread started.
     const REFERENCE_TIME frame = (REFERENCE_TIME)(10000000.0f / (std::max)(parent()->framerate(), 1.0f));
-    REFERENCE_TIME start = now;
-    REFERENCE_TIME end = now + frame;
+    REFERENCE_TIME start = 0;
+    if (!parent()->streamTime(&start))
+    {
+        start = (REFERENCE_TIME)(m_clock.get() * 10000000.0);
+    }
+    REFERENCE_TIME end = start + frame;
     pms->SetTime(&start, &end);
     pms->SetSyncPoint(TRUE);
     pms->SetDiscontinuity(!m_started);
@@ -445,7 +487,7 @@ HRESULT PhoneCamStream::CheckMediaType(const CMediaType* pmt)
 {
     CheckPointer(pmt, E_POINTER);
     int w = 0, h = 0;
-    if (!validRgb24(pmt, &w, &h))
+    if (!validRgb24(pmt, &w, &h) || !parent()->offers(w, h))
     {
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
@@ -463,7 +505,8 @@ HRESULT PhoneCamStream::DecideBufferSize(IMemAllocator* pAlloc, ALLOCATOR_PROPER
         return E_UNEXPECTED;
     }
     pProperties->cBuffers = 2;
-    pProperties->cbBuffer = (long)pvi->bmiHeader.biSizeImage;
+    pProperties->cbBuffer = (long)phonecam::dib_size(pvi->bmiHeader.biWidth,
+                                                     std::abs(pvi->bmiHeader.biHeight));
     ALLOCATOR_PROPERTIES actual;
     HRESULT hr = pAlloc->SetProperties(pProperties, &actual);
     if (FAILED(hr))
@@ -548,12 +591,51 @@ HRESULT PhoneCamStream::QuerySupported(REFGUID guidPropSet, DWORD dwPropID, DWOR
 
 HRESULT PhoneCamStream::SetFormat(AM_MEDIA_TYPE* mt)
 {
-    return parent()->SetFormat(mt);
+    if (!mt)
+    {
+        return E_POINTER;
+    }
+    int w = 0, h = 0;
+    if (!validRgb24(mt, &w, &h))
+    {
+        return VFW_E_INVALIDMEDIATYPE;
+    }
+    const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)mt->pbFormat;
+    const float fps = vih->AvgTimePerFrame > 0 ? 10000000.0f / (float)vih->AvgTimePerFrame : 0.0f;
+
+    CAutoLock lock(m_pFilter->pStateLock());
+    if (!IsConnected())
+    {
+        parent()->choose(w, h, fps);
+        return S_OK;
+    }
+    // Connected: only a stopped graph can switch, and only to a type the other side takes.
+    IFilterGraph* graph = m_pFilter->GetFilterGraph();
+    if (!m_pFilter->IsStopped() || !graph || GetConnected()->QueryAccept(mt) != S_OK)
+    {
+        return VFW_E_WRONG_STATE;
+    }
+    parent()->choose(w, h, fps);
+    return graph->Reconnect(this);
 }
 
 HRESULT PhoneCamStream::GetFormat(AM_MEDIA_TYPE** out_pmt)
 {
-    return parent()->GetFormat(out_pmt);
+    if (!out_pmt)
+    {
+        return E_POINTER;
+    }
+    CAutoLock lock(m_pFilter->pStateLock());
+    if (IsConnected())
+    {
+        *out_pmt = CreateMediaType(&m_mt);
+    }
+    else
+    {
+        const auto size = parent()->sizes().front();
+        *out_pmt = makeMediaType(size.first, size.second, parent()->framerate());
+    }
+    return *out_pmt ? S_OK : E_OUTOFMEMORY;
 }
 
 HRESULT PhoneCamStream::GetNumberOfCapabilities(int* out_count, int* out_size)

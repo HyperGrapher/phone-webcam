@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "../platform/common/capture_exclusion.h"
+#include "dpi.h"
 
 namespace phonecam {
 namespace {
@@ -12,6 +13,21 @@ constexpr wchar_t kClass[] = L"PhoneCamLiveIndicator";
 HWND g_hwnd = nullptr;
 IRect g_area{};
 bool g_unsupported = false;  // capture exclusion failed once: never flash the label again
+UINT g_dpi = 96;             // of the monitor the label is on
+
+UINT area_dpi(const IRect& area) {
+  const RECT r{area.left, area.top, area.right, area.bottom};
+  return monitor_dpi(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST));
+}
+
+/// Puts the label at the top centre of `area`, sized for that monitor.
+void place(const IRect& area) {
+  g_dpi = area_dpi(area);
+  const int w = scaled(190, g_dpi), h = scaled(30, g_dpi), round = scaled(16, g_dpi);
+  SetWindowPos(g_hwnd, HWND_TOPMOST, area.left + (area.width() - w) / 2, area.top + scaled(6, g_dpi), w, h, SWP_NOACTIVATE);
+  SetWindowRgn(g_hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, round, round), TRUE);
+  InvalidateRect(g_hwnd, nullptr, TRUE);
+}
 
 LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
@@ -25,7 +41,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       DeleteObject(red);
       SetBkMode(dc, TRANSPARENT);
       SetTextColor(dc, RGB(255, 255, 255));
-      HFONT font = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+      HFONT font = ui_font(15, FW_SEMIBOLD, g_dpi);
       HGDIOBJ old = SelectObject(dc, font);
       DrawTextW(dc, L"●  DESKTOP LIVE", -1, &c, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
       SelectObject(dc, old);
@@ -33,6 +49,9 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       EndPaint(hwnd, &ps);
       return 0;
     }
+    case WM_DPICHANGED:  // the scale of its monitor changed (or it moved to another one)
+      if (g_hwnd && area_dpi(g_area) != g_dpi) place(g_area);
+      return 0;
     case WM_NCHITTEST:
       return HTTRANSPARENT;
     case WM_ERASEBKGND:
@@ -48,9 +67,9 @@ bool show_live_indicator(const IRect& area) {
   // Called every poll while live: only touch the window when the target area really changed, so it never
   // flickers (it used to be destroyed and recreated each time).
   if (g_hwnd) {
-    if (area == g_area) return true;
+    if (area == g_area && area_dpi(area) == g_dpi) return true;
     g_area = area;
-    SetWindowPos(g_hwnd, HWND_TOPMOST, area.left + (area.width() - 190) / 2, area.top + 6, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    place(area);
     return true;
   }
   g_area = area;
@@ -61,11 +80,8 @@ bool show_live_indicator(const IRect& area) {
   wc.lpszClassName = kClass;
   RegisterClassW(&wc);
 
-  const int w = 190, h = 30;
-  const int x = area.left + (area.width() - w) / 2;
-  const int y = area.top + 6;
   g_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, kClass,
-                           L"PhoneCam desktop live", WS_POPUP, x, y, w, h, nullptr, nullptr, inst, nullptr);
+                           L"PhoneCam desktop live", WS_POPUP, area.left, area.top, 1, 1, nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) return false;
   SetLayeredWindowAttributes(g_hwnd, 0, 235, LWA_ALPHA);
   if (!exclude_from_capture(g_hwnd)) {  // it would end up in the picture: do not show it
@@ -74,8 +90,7 @@ bool show_live_indicator(const IRect& area) {
     g_unsupported = true;
     return false;
   }
-  HRGN round = CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16);
-  SetWindowRgn(g_hwnd, round, TRUE);
+  place(area);
   ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
   return true;
 }

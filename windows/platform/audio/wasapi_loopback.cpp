@@ -23,16 +23,18 @@ bool WasapiLoopback::open(const std::wstring& endpoint_id, Sink sink) {
   failed_ = false;
   start_ok_ = false;
   ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  thread_ = std::thread([this] { run(); });
-  WaitForSingleObject(ready_, 5000);
-  CloseHandle(ready_);
-  ready_ = nullptr;
-  if (!start_ok_) {
+  thread_ = std::thread([this, ready = ready_] { run(ready); });
+  const bool signalled = WaitForSingleObject(ready_, 5000) == WAIT_OBJECT_0;
+  // start_ok_ and error_ belong to the thread until it has signalled or ended.
+  const bool ok = signalled && start_ok_;
+  if (!ok) {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
-    return false;
+    if (!signalled) error_ = L"the audio device did not start in time";
   }
-  return true;
+  CloseHandle(ready_);  // only now: a thread that was late has set it before ending
+  ready_ = nullptr;
+  return ok;
 }
 
 void WasapiLoopback::close() {
@@ -41,13 +43,13 @@ void WasapiLoopback::close() {
   running_ = false;
 }
 
-void WasapiLoopback::run() {
+void WasapiLoopback::run(HANDLE ready) {
   const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
   auto fail = [&](const wchar_t* what, HRESULT hr) {
     wchar_t buf[160];
     swprintf_s(buf, L"%s (0x%08X)", what, static_cast<unsigned>(hr));
     error_ = buf;
-    SetEvent(ready_);
+    SetEvent(ready);
   };
 
   ComPtr<IMMDeviceEnumerator> en;
@@ -95,7 +97,7 @@ void WasapiLoopback::run() {
   }
   start_ok_ = true;
   running_ = true;
-  SetEvent(ready_);
+  SetEvent(ready);
 
   DWORD task = 0;
   HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);

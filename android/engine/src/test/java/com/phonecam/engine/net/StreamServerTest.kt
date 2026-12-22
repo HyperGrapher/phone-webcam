@@ -146,6 +146,34 @@ class StreamServerTest {
     }
 
     @Test
+    fun onlyThreeHandshakesAtOnceAndEachHasADeadline() {
+        val s = StreamServer(
+            0, pairKey, phoneId, pcId, helloJson = { "{}" }, onClientChanged = { }, onControl = { }, onError = { },
+            clockUs = { 0L }, handshakeTimeoutMs = 600,
+        ).also { it.start(); server = it }
+        val silent = List(3) { Socket(InetAddress.getLoopbackAddress(), s.localPort).apply { soTimeout = 3000 } }
+        Thread.sleep(100)
+        assertEquals(null, connect(s.localPort)) // no free slot
+        // Trickling a byte now and then does not extend the deadline.
+        for (i in 0 until 4) {
+            Thread.sleep(200)
+            try { silent[0].getOutputStream().write(0) } catch (_: java.io.IOException) { }
+        }
+        for (x in silent) {
+            val ended = try { x.getInputStream().read() < 0 } catch (_: java.net.SocketException) { true }
+            assertTrue(ended)
+        }
+        assertNotNull(connect(s.localPort))
+    }
+
+    @Test
+    fun sendBufferFollowsTheBitrateWithinLimits() {
+        assertEquals(64 * 1024, StreamServer.sendBufferFor(0))
+        assertEquals(150_000, StreamServer.sendBufferFor(8_000_000))
+        assertEquals(256 * 1024, StreamServer.sendBufferFor(40_000_000))
+    }
+
+    @Test
     fun tamperedFrameDropsTheConnection() {
         val s = newServer()
         val pc = connect(s.localPort)!!

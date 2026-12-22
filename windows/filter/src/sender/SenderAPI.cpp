@@ -15,6 +15,7 @@ struct Camera
 };
 
 std::atomic<Camera*>    s_camera;
+std::atomic<pcam::CreateError> s_last_error{pcam::CreateError::None};
 
 } //namespace
 
@@ -24,7 +25,10 @@ namespace sender {
 
 CameraHandle    CreateCamera(int width, int height, float framerate)
 {
-    if (auto fb = FrameBuffer::create(width, height, framerate))
+    CreateError error = CreateError::None;
+    auto fb = FrameBuffer::create(width, height, framerate, &error);
+    s_last_error = error;
+    if (fb)
     {
         Camera* camera = new Camera{ fb, Timer() };
         Camera* expected = nullptr;
@@ -33,8 +37,14 @@ CameraHandle    CreateCamera(int width, int height, float framerate)
             return camera;
         }
         delete camera;
+        s_last_error = CreateError::AlreadyRunning;
     }
     return nullptr;
+}
+
+CreateError     LastCreateError()
+{
+    return s_last_error.load();
 }
 
 void            DeleteCamera(CameraHandle camera)
@@ -55,25 +65,6 @@ void            SendFrame(CameraHandle camera, const void* image_bits)
         // Pacing is the caller's job (the app's output thread runs on a timer).
         target->m_frame_buffer.write(image_bits);
     }
-}
-
-bool            WaitForConnection(CameraHandle camera, float timeout)
-{
-    Camera* target = static_cast<Camera*>(camera);
-    if (target && s_camera.load() == target)
-    {
-        Timer timer;
-        while (!target->m_frame_buffer.connected())
-        {
-            if (0.0f < timeout && timeout <= timer.get())
-            {
-                return false;
-            }
-            Timer::sleep(0.001f);
-        }
-        return true;
-    }
-    return false;
 }
 
 bool            IsConnected(CameraHandle camera)

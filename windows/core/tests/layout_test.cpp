@@ -80,3 +80,14 @@ TEST_CASE("a dragged region is mapped to its monitor") {
   CHECK_FALSE(region_on_monitor({10, 10, 20, 20}, mons).has_value());          // too small
   CHECK_FALSE(region_on_monitor({5000, 5000, 5200, 5200}, mons).has_value());  // outside everything
 }
+
+TEST_CASE("an area of a rotated monitor maps into the panel picture") {
+  // A 1920x1080 panel turned by 90 degrees: the user sees 1080x1920.
+  CHECK(to_panel({0, 0, 1080, 1920}, 1080, 1920, 90) == IRect{0, 0, 1920, 1080});
+  // The user's top-left corner is the panel's bottom-left corner.
+  CHECK(to_panel({0, 0, 100, 200}, 1080, 1920, 90) == IRect{0, 980, 200, 1080});
+  // Turned by 270 degrees it is the panel's top-right corner.
+  CHECK(to_panel({0, 0, 100, 200}, 1080, 1920, 270) == IRect{1720, 0, 1920, 100});
+  CHECK(to_panel({0, 0, 100, 200}, 1920, 1080, 180) == IRect{1820, 880, 1920, 1080});
+  CHECK(to_panel({10, 20, 30, 40}, 1920, 1080, 0) == IRect{10, 20, 30, 40});
+}

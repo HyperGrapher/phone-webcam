@@ -9,11 +9,18 @@
 namespace pcam {
 
 
-/// Security attributes for the named objects shared between the PhoneCam app and the camera
-/// filter loaded into other programs. Everyone, plus app containers and low-integrity
-/// processes (sandboxed browsers and conferencing apps), may open them.
+/// Which shared object a security descriptor is for. The current user and SYSTEM always get full
+/// access; the entries say what sandboxed programs (app containers, low integrity) may do on top.
+enum class SharedObject
+{
+    FrameMemory,        ///< read only: a sandboxed process must not be able to change the frames
+    ReceiverMemory,     ///< read and write: the filter's "I am watching" heartbeat
+    Mutex,              ///< wait and release
+    Event,              ///< wait only
+};
+
 /// Returns nullptr if the descriptor could not be built (default security is then used).
-SECURITY_ATTRIBUTES* SharedObjectSecurity();
+SECURITY_ATTRIBUTES* SharedObjectSecurity(SharedObject kind);
 
 
 /// Time Measurement and Sleep
@@ -34,19 +41,58 @@ class Timer
 };
 
 
-/// Inter-process Mutex
+/// Inter-process Mutex. Waits are always bounded: another process may hang while holding it.
 class NamedMutex
 {
  public:
-    explicit NamedMutex(const char* name);
+    NamedMutex() {}
+    static NamedMutex create(const char* name);     ///< sender
+    static NamedMutex open(const char* name);       ///< receiver: never creates
 
-    void        lock();
+    explicit operator bool() const { return m_handle != nullptr; }
+
+    bool        lock(unsigned timeout_ms);          ///< false: not acquired
     void        unlock();
 
  private:
     std::shared_ptr<void>   m_handle;
+};
 
-    static void closeHandle(void*);
+
+/// Holds a NamedMutex for a scope; test it before touching the protected data.
+class MutexLock
+{
+ public:
+    MutexLock(NamedMutex& mutex, unsigned timeout_ms) :
+        m_mutex(mutex), m_locked(mutex.lock(timeout_ms)) {}
+    ~MutexLock() { if (m_locked) m_mutex.unlock(); }
+    MutexLock(const MutexLock&) = delete;
+    MutexLock& operator=(const MutexLock&) = delete;
+
+    explicit operator bool() const { return m_locked; }
+
+ private:
+    NamedMutex&     m_mutex;
+    bool            m_locked;
+};
+
+
+/// Inter-process manual-reset event.
+class NamedEvent
+{
+ public:
+    NamedEvent() {}
+    static NamedEvent create(const char* name);     ///< sender
+    static NamedEvent open(const char* name);       ///< receiver: may only wait
+
+    explicit operator bool() const { return m_handle != nullptr; }
+
+    void        set();
+    void        reset();
+    bool        wait(unsigned timeout_ms) const;    ///< true: signalled
+
+ private:
+    std::shared_ptr<void>   m_handle;
 };
 
 
@@ -55,8 +101,12 @@ class SharedMemory
 {
  public:
     SharedMemory() {}
-    static SharedMemory create(const char* name, unsigned long size);
-    static SharedMemory open(const char* name);
+    /// Creates, or reuses an existing mapping when it is large enough (see tooSmall()).
+    static SharedMemory create(const char* name, unsigned long size, SharedObject kind);
+    static SharedMemory openRead(const char* name);
+    static SharedMemory openWrite(const char* name);
+    /// True after create() failed because an older, smaller mapping is still held by someone.
+    bool            tooSmall() const { return m_too_small; }
 
     explicit operator bool() const { return get() != nullptr; }
 
@@ -68,9 +118,9 @@ class SharedMemory
     std::shared_ptr<void>   m_handle;
     std::shared_ptr<void>   m_address;
     unsigned long           m_size = 0;
+    bool                    m_too_small = false;
 
-    explicit SharedMemory(const char* name, unsigned long size);
-    explicit SharedMemory(const char* name);
+    static SharedMemory openWith(const char* name, unsigned long access);
     void    release();
 
     static void closeHandle(void*);

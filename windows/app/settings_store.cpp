@@ -41,13 +41,36 @@ SettingsStore::SettingsStore() {
   CoTaskMemFree(appdata);
 }
 
-Settings SettingsStore::load() const {
-  if (path_.empty()) return {};
-  std::ifstream f(std::filesystem::path(path_), std::ios::binary);
-  if (!f) return {};
+namespace {
+
+std::optional<Settings> read_settings(const std::wstring& path, bool* exists = nullptr) {
+  std::ifstream f(std::filesystem::path(path), std::ios::binary);
+  if (exists) *exists = static_cast<bool>(f);
+  if (!f) return std::nullopt;
   std::stringstream ss;
   ss << f.rdbuf();
-  return settings_from_json(ss.str()).value_or(Settings{});
+  return settings_from_json(ss.str());
+}
+
+bool write_flushed(const std::wstring& path, const std::string& text) {
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  DWORD written = 0;
+  const bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size() &&
+                  FlushFileBuffers(f);
+  CloseHandle(f);
+  return ok;
+}
+
+}  // namespace
+
+Settings SettingsStore::load(bool* damaged) const {
+  if (damaged) *damaged = false;
+  if (path_.empty()) return {};
+  bool exists = false;
+  if (auto s = read_settings(path_, &exists)) return *s;
+  if (damaged) *damaged = exists;
+  return read_settings(path_ + L".bak").value_or(Settings{});
 }
 
 bool SettingsStore::save(const Settings& s) const {
@@ -55,14 +78,10 @@ bool SettingsStore::save(const Settings& s) const {
   const std::wstring dir = path_.substr(0, path_.find_last_of(L'\\'));
   CreateDirectoryW(dir.c_str(), nullptr);
   const std::wstring tmp = path_ + L".tmp";
-  {
-    std::ofstream f(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    const std::string text = settings_to_json(s);
-    f.write(text.data(), static_cast<std::streamsize>(text.size()));
-    if (!f) return false;
-  }
-  return MoveFileExW(tmp.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+  if (!write_flushed(tmp, settings_to_json(s))) return false;
+  // Only a readable file may become the backup.
+  if (read_settings(path_)) CopyFileW(path_.c_str(), (path_ + L".bak").c_str(), FALSE);
+  return MoveFileExW(tmp.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
 std::optional<PairKey> pair_key_of(const Settings& s) {

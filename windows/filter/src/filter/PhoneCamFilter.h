@@ -32,15 +32,21 @@ public:
     HRESULT STDMETHODCALLTYPE GetStreamCaps(int index, AM_MEDIA_TYPE** out_pmt, BYTE* out_scc) override;
 
     /// Sizes offered to applications; the preferred one (sender's or default) comes first.
+    /// After SetFormat only the chosen size is offered.
     std::vector<std::pair<int, int>> sizes() const;
-    float framerate() const { return m_framerate; }
-    bool acceptable(int width, int height) const;
+    float framerate() const;
+    bool offers(int width, int height) const;
+    /// Remembers the application's choice. fps <= 0 keeps the current rate.
+    void choose(int width, int height, float fps);
+    /// Stream time of the running graph; false when there is no clock or it is not running.
+    bool streamTime(REFERENCE_TIME* out);
 
 private:
     mutable CCritSec    m_critsec;
     int                 m_pref_width;
     int                 m_pref_height;
     float               m_framerate;
+    bool                m_chosen = false;
 
     PhoneCamFilter(LPUNKNOWN lpunk, const GUID& clsid, HRESULT* phr);
 };
@@ -89,9 +95,10 @@ private:
     void    closeSource();
     void    pollSource(int dw, int dh);          // opens/refreshes; sets m_have_picture and m_dib
     bool    waitForPicture(int dw, int dh);      // paces; returns true if a live picture is in m_dib
+    bool    topDown() const;
 
     CCritSec                    m_critsec;
-    FrameBuffer                 m_fb = FrameBuffer::open();
+    FrameBuffer                 m_fb;            // opened by the streaming thread, on demand
     Timer                       m_since_open;
     Timer                       m_since_new;     // time since the last new frame arrived
     Timer                       m_since_delivery;
@@ -105,6 +112,7 @@ private:
     std::vector<std::uint8_t>   m_dib;           // composed live picture
     std::vector<std::uint8_t>   m_nosource;      // composed "no source" picture
     int                         m_nosource_w = 0, m_nosource_h = 0;
+    bool                        m_nosource_top_down = false;
 };
 
 } // namespace pcam

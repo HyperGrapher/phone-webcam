@@ -7,6 +7,7 @@
 
 #include <cwchar>
 #include <functional>
+#include <optional>
 #include <vector>
 #include <memory>
 #include <string>
@@ -16,6 +17,7 @@
 #include "../platform/capture/window_capture.h"
 #include "../platform/capture/window_list.h"
 #include "../platform/audio/wasapi_loopback.h"
+#include "camera_check.h"
 #include "command_palette.h"
 #include "live_indicator.h"
 #include "region_picker.h"
@@ -47,6 +49,7 @@ constexpr UINT kCmdMicSetup = 1008;
 constexpr UINT kCmdSyncLater = 1009;
 constexpr UINT kCmdSyncEarlier = 1010;
 constexpr UINT kCmdSyncReset = 1011;
+constexpr UINT kCmdCheckCamera = 1012;
 constexpr UINT kCmdSrcPhone = 1020;
 constexpr UINT kCmdSrcRegion = 1021;
 constexpr UINT kCmdStopAll = 1026;
@@ -69,6 +72,7 @@ constexpr UINT kMsgRunCommand = WM_APP + 3;  // lParam: std::function<void()>* (
 constexpr int kHotkeyPalette = 2;       // Ctrl+Win+Alt+P: command menu
 constexpr int kHotkeyToggle = 1;        // Ctrl+Alt+P: phone <-> last desktop source
 constexpr UINT_PTR kTipTimer = 1;
+constexpr UINT_PTR kTrayRetryTimer = 2;
 constexpr wchar_t kClass[] = L"PhoneCamTrayWindow";
 constexpr wchar_t kMutex[] = L"Local\\PhoneCam.SingleInstance";
 
@@ -85,6 +89,14 @@ std::wstring g_source_problem;
 std::vector<phonecam::AudioEndpoint> g_loop_devices;  // snapshot taken when the menu opened
 HICON g_icon_normal = nullptr, g_icon_live = nullptr;
 bool g_manual = false;          // connected by typed address instead of automatic search
+// A new pairing that no phone has used yet. It replaces the stored one at the first handshake and
+// is thrown away if the pairing window is closed before that.
+std::optional<phonecam::Settings> g_pending_pairing;
+std::uint64_t g_session_serial = 0;  // tells a late "connected" message of an old session apart
+std::wstring g_fallback_note;        // why the session went back to the phone by itself
+UINT g_taskbar_created = 0;
+bool g_quitting = false;
+bool g_hotkey_toggle = false, g_hotkey_mute = false, g_hotkey_palette = false;
 
 std::string Narrow(const std::wstring& w) {
   std::string s;
@@ -106,24 +118,26 @@ void ApplyMic();
 bool StartSession(const std::string& manual_host, bool show_preview) {
   g_session.stop();
   std::optional<LinkConfig> cfg;
-  const auto key = phonecam::pair_key_of(g_settings);
-  if (key && g_settings.pc_id) {
+  const phonecam::Settings& pairing = g_pending_pairing ? *g_pending_pairing : g_settings;
+  const auto key = phonecam::pair_key_of(pairing);
+  if (key && pairing.pc_id) {
     cfg.emplace();
     cfg->key = *key;
-    cfg->pc_id = *g_settings.pc_id;
-    cfg->phone_id = g_settings.phone_id;
+    cfg->pc_id = *pairing.pc_id;
+    cfg->phone_id = pairing.phone_id;
     cfg->manual_host = manual_host;
-    cfg->last_host = g_settings.last_host;
-    cfg->port = g_settings.last_port;
+    cfg->last_host = pairing.last_host;
+    cfg->port = pairing.last_port;
   }
   g_manual = cfg && !manual_host.empty();
   phonecam::SessionOptions opt = g_options;
   opt.show_preview = show_preview;
   HWND notify = g_hwnd;
-  g_session.start(cfg, [notify](const LinkConnected& c) {
-    PostMessageW(notify, kMsgConnected, 0, reinterpret_cast<LPARAM>(new LinkConnected(c)));
+  const std::uint64_t serial = ++g_session_serial;
+  g_session.start(cfg, [notify, serial](const LinkConnected& c) {
+    PostMessageW(notify, kMsgConnected, static_cast<WPARAM>(serial), reinterpret_cast<LPARAM>(new LinkConnected(c)));
   }, opt);
-  g_session.set_source(g_source);
+  g_source.generation = g_session.set_source(g_source);
   ApplyMic();
   return true;
 }
@@ -140,11 +154,14 @@ std::wstring SourceName(const phonecam::SourceSpec& sp) {
 }
 
 std::wstring StatusLine() {
+  const std::wstring graphics = g_session.graphics_problem();
+  if (!graphics.empty()) return graphics;
   if (g_source.off()) return L"All streams stopped";
   if (g_source.desktop()) {
     if (!g_source_problem.empty()) return g_source_problem;
     return L"Desktop live: camera shows " + SourceName(g_source);
   }
+  if (!g_fallback_note.empty()) return g_fallback_note;
   if (!g_settings.paired()) return L"Not paired";
   if (!g_session.running()) return L"Paired, not running";
   const LinkSnapshot s = g_session.status();
@@ -158,6 +175,7 @@ std::wstring StatusLine() {
     case LinkProblem::WrongKey: return L"Phone has a different key: pair again";
     case LinkProblem::PhoneRefused: return L"Phone refused this PC: pair again";
     case LinkProblem::OtherPhone: return L"Another phone answered: pair again to switch phones";
+    case LinkProblem::SendStalled: return L"Phone stopped reading; reconnecting...";
     default: break;
   }
   return L"Searching for " + phone + L"...";
@@ -174,6 +192,14 @@ std::wstring PairStatusLine() {
 }
 
 void SavePairingEvent(const LinkConnected& c) {
+  if (g_pending_pairing) {  // the new phone proved it has the new key: now replace the old pairing
+    g_settings.pc_id = g_pending_pairing->pc_id;
+    g_settings.pc_name = g_pending_pairing->pc_name;
+    g_settings.key_blob = g_pending_pairing->key_blob;
+    g_settings.phone_id.reset();
+    g_settings.phone_name.clear();
+    g_pending_pairing.reset();
+  }
   g_settings.last_host = c.host;
   g_settings.last_port = c.port;
   if (!g_settings.phone_id) g_settings.phone_id = c.phone_id;
@@ -181,15 +207,23 @@ void SavePairingEvent(const LinkConnected& c) {
   g_store.save(g_settings);
 }
 
+// The pairing window was closed. Without a handshake the old pairing stays.
+void CancelPendingPairing() {
+  if (!g_pending_pairing || g_quitting) return;
+  g_pending_pairing.reset();
+  StartSession({}, false);
+}
+
 void DoPair(HWND owner) {
-  const auto info = phonecam::create_pairing(g_settings);
+  phonecam::Settings pending = g_settings;
+  const auto info = phonecam::create_pairing(pending);
   if (!info) {
     MessageBoxW(owner, L"Could not create a pairing key. Windows refused to protect it for your account.", L"PhoneCam", MB_ICONERROR);
     return;
   }
-  g_store.save(g_settings);
+  g_pending_pairing = std::move(pending);
   StartSession({}, false);
-  phonecam::show_pair_window(owner, phonecam::make_pairing_uri(*info), PairStatusLine);
+  phonecam::show_pair_window(owner, phonecam::make_pairing_uri(*info), PairStatusLine, CancelPendingPairing);
 }
 
 void DoForget(HWND owner) {
@@ -197,6 +231,7 @@ void DoForget(HWND owner) {
                   MB_YESNO | MB_ICONQUESTION) != IDYES) {
     return;
   }
+  g_pending_pairing.reset();
   phonecam::close_pair_window();
   phonecam::clear_pairing(g_settings);
   g_store.save(g_settings);
@@ -380,7 +415,8 @@ void SetSource(const phonecam::SourceSpec& sp, bool remember = true) {
   g_source = sp;
   if (sp.desktop()) g_last_desktop = sp;
   g_source_problem.clear();
-  g_session.set_source(g_source);
+  g_fallback_note.clear();
+  g_source.generation = g_session.set_source(g_source);
   if (remember) SaveSource();
   if (!sp.desktop()) phonecam::hide_live_indicator();
   ApplyTrayIcon();
@@ -390,15 +426,18 @@ void SetSource(const phonecam::SourceSpec& sp, bool remember = true) {
 // Called every 500 ms: picks up problems (window closed, monitor unplugged) and keeps the indicator in step.
 void PollSource() {
   const phonecam::SourceStatus st = g_session.source_status();
+  // A status that answers an older request says nothing about what the camera shows now.
+  if (st.generation != g_source.generation) return;
   bool changed = false;
-  if (st.kind != g_source.kind && g_source.desktop() && st.kind == phonecam::SourceKind::Phone) {  // e.g. the window closed
-    // The session fell back to the phone (for example the captured window was closed).
+  if (st.fell_back && g_source.desktop()) {  // e.g. the captured window was closed
     g_source.kind = phonecam::SourceKind::Phone;
+    g_fallback_note = st.problem;
     SaveSource();
     changed = true;
   }
-  if (st.problem != g_source_problem) {
-    g_source_problem = st.problem;
+  const std::wstring problem = g_source.desktop() ? st.problem : std::wstring();
+  if (problem != g_source_problem) {
+    g_source_problem = problem;
     changed = true;
   }
   if (changed || g_source.desktop()) RefreshIndicator(st);
@@ -525,7 +564,8 @@ void AppendMicMenu(HMENU menu) {
   AppendMenuW(sub, MF_STRING | (mode == MicMode::PcSound ? MF_CHECKED : 0), kCmdMicPc, L"PC sound only");
   AppendMenuW(sub, MF_STRING | (mode == MicMode::Both ? MF_CHECKED : 0), kCmdMicBoth, L"Phone microphone + PC sound (mixed)");
   AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(sub, MF_STRING | (g_settings.mic_mute ? MF_CHECKED : 0), kCmdMicMute, L"Mute microphone   (Ctrl+Alt+M)");
+  AppendMenuW(sub, MF_STRING | (g_settings.mic_mute ? MF_CHECKED : 0), kCmdMicMute,
+              g_hotkey_mute ? L"Mute microphone   (Ctrl+Alt+M)" : L"Mute microphone   (hotkey unavailable)");
   AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
   for (int pass = 0; pass < 2; ++pass) {
     HMENU vol = CreatePopupMenu();
@@ -642,8 +682,10 @@ void AppendSourceMenu(HMENU menu) {
   AppendMenuW(sub, MF_STRING | (g_source.fps == 15 ? MF_CHECKED : 0), kCmdOptFps15, L"Desktop 15 fps (saves power)");
   AppendMenuW(sub, MF_STRING | (g_source.fps == 30 ? MF_CHECKED : 0), kCmdOptFps30, L"Desktop 30 fps");
   AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"Ctrl+Alt+P: phone <-> desktop");
-  AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"Ctrl+Win+Alt+P: command menu");
+  AppendMenuW(sub, MF_STRING | MF_GRAYED, 0,
+              g_hotkey_toggle ? L"Ctrl+Alt+P: phone <-> desktop" : L"Ctrl+Alt+P: phone <-> desktop (hotkey unavailable)");
+  AppendMenuW(sub, MF_STRING | MF_GRAYED, 0,
+              g_hotkey_palette ? L"Ctrl+Win+Alt+P: command menu" : L"Ctrl+Win+Alt+P: command menu (hotkey unavailable)");
   const std::wstring label = L"Camera source: " + (g_source.off() ? std::wstring(L"stopped") : g_source.desktop() ? SourceName(g_source) : std::wstring(L"phone"));
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label.c_str());
 }
@@ -657,17 +699,24 @@ void ChooseOption(UINT cmd) {
   SetSource(sp);
 }
 
+// Adds the icon; if Explorer is not ready (early in logon) a timer tries again.
 void AddTrayIcon(HWND hwnd) {
-  g_nid.cbSize = sizeof(g_nid);
-  g_nid.hWnd = hwnd;
-  g_nid.uID = 1;
+  if (!g_icon_normal) {
+    g_icon_normal = LoadIconW(nullptr, IDI_APPLICATION);
+    g_icon_live = MakeDotIcon(RGB(214, 43, 43));
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = hwnd;
+    g_nid.uID = 1;
+    g_nid.uCallbackMessage = kTrayMsg;
+    wcscpy_s(g_nid.szTip, L"PhoneCam");
+  }
   g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-  g_nid.uCallbackMessage = kTrayMsg;
-  g_icon_normal = LoadIconW(nullptr, IDI_APPLICATION);
-  g_icon_live = MakeDotIcon(RGB(214, 43, 43));
-  g_nid.hIcon = g_icon_normal;
-  wcscpy_s(g_nid.szTip, L"PhoneCam");
-  Shell_NotifyIconW(NIM_ADD, &g_nid);
+  g_nid.hIcon = g_source.desktop() ? g_icon_live : g_icon_normal;
+  if (Shell_NotifyIconW(NIM_ADD, &g_nid) || Shell_NotifyIconW(NIM_MODIFY, &g_nid)) {
+    KillTimer(hwnd, kTrayRetryTimer);
+  } else {
+    SetTimer(hwnd, kTrayRetryTimer, 2000, nullptr);
+  }
 }
 
 void UpdateTipNow() {
@@ -683,6 +732,9 @@ void UpdateTip() { UpdateTipNow(); }
 void ShowMenu(HWND hwnd) {
   HMENU menu = CreatePopupMenu();
   AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, StatusLine().c_str());
+  AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+              phonecam::camera_installed() ? L"Camera: installed" : L"Camera: NOT installed - run register.cmd");
+  AppendMenuW(menu, MF_STRING, kCmdCheckCamera, L"Check camera...");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendSourceMenu(menu);
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -692,7 +744,9 @@ void ShowMenu(HWND hwnd) {
   AppendMicMenu(menu);
   {
     const auto mic = phonecam::check_mic_setup();
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, MicLine(mic.result.state).c_str());
+    const std::wstring unsupported = g_session.audio_status().format_problem;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                unsupported.empty() ? MicLine(mic.result.state).c_str() : (L"Microphone: " + unsupported).c_str());
     AppendMenuW(menu, MF_STRING, kCmdMicSetup,
                 mic.result.state == phonecam::MicSetup::Ready ? L"Microphone help..." : L"Set up microphone...");
     HMENU sync = CreatePopupMenu();
@@ -716,20 +770,26 @@ void ShowMenu(HWND hwnd) {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (g_taskbar_created && msg == g_taskbar_created) {  // Explorer restarted: the icon is gone
+    AddTrayIcon(hwnd);
+    UpdateTipNow();
+    return 0;
+  }
   switch (msg) {
     case WM_CREATE:
       g_hwnd = hwnd;
       AddTrayIcon(hwnd);
       SetTimer(hwnd, kTipTimer, 500, nullptr);
-      RegisterHotKey(hwnd, kHotkeyToggle, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
-      RegisterHotKey(hwnd, kHotkeyMute, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
-      RegisterHotKey(hwnd, kHotkeyPalette, MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, 'P');
+      g_hotkey_toggle = RegisterHotKey(hwnd, kHotkeyToggle, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P') != 0;
+      g_hotkey_mute = RegisterHotKey(hwnd, kHotkeyMute, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M') != 0;
+      g_hotkey_palette = RegisterHotKey(hwnd, kHotkeyPalette, MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, 'P') != 0;
       return 0;
     case WM_TIMER:
       if (wp == kTipTimer) {
         PollSource();
         UpdateTip();
       }
+      if (wp == kTrayRetryTimer) AddTrayIcon(hwnd);
       return 0;
     case WM_HOTKEY:
       if (wp == kHotkeyToggle) ToggleSourceHotkey();
@@ -747,7 +807,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case kMsgConnected: {
       std::unique_ptr<LinkConnected> c(reinterpret_cast<LinkConnected*>(lp));
-      SavePairingEvent(*c);
+      if (static_cast<std::uint64_t>(wp) == g_session_serial) SavePairingEvent(*c);
       return 0;
     }
     case WM_COMMAND:
@@ -758,6 +818,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kCmdPreview: g_session.show_preview(); break;
         case kCmdManual: AskManual(hwnd); break;
         case kCmdAuto: StartSession({}, false); break;
+        case kCmdCheckCamera: phonecam::run_camera_check(); break;
         case kCmdMicSetup: MicGuide(hwnd); break;
         case kCmdSyncLater: ChangeSync(10, false); break;
         case kCmdSyncEarlier: ChangeSync(-10, false); break;
@@ -800,7 +861,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     case WM_DESTROY:
+      g_quitting = true;
       KillTimer(hwnd, kTipTimer);
+      KillTimer(hwnd, kTrayRetryTimer);
       UnregisterHotKey(hwnd, kHotkeyToggle);
       UnregisterHotKey(hwnd, kHotkeyPalette);
       UnregisterHotKey(hwnd, kHotkeyMute);
@@ -819,10 +882,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutex);
-  if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+  if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    MessageBoxW(nullptr, L"PhoneCam is already running. Right-click its icon next to the clock.", L"PhoneCam",
+                MB_ICONINFORMATION | MB_SETFOREGROUND);
+    return 0;
+  }
 
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // audio endpoint queries on the UI thread
-  g_settings = g_store.load();
+  bool settings_damaged = false;
+  g_settings = g_store.load(&settings_damaged);
   g_options.audio_offset_ms = g_settings.audio_offset_ms;
 
   WNDCLASSW wc{};
@@ -830,9 +898,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   wc.hInstance = inst;
   wc.lpszClassName = kClass;
   RegisterClassW(&wc);
-  // Message-only window: receives tray and (later) hotkey messages.
-  HWND hwnd = CreateWindowExW(0, kClass, L"PhoneCam", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
+  g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+  // A hidden top-level window for tray and hotkey messages. Not message-only: those never hear the
+  // TaskbarCreated broadcast.
+  HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, L"PhoneCam", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
   if (!hwnd) return 1;
+  ChangeWindowMessageFilterEx(hwnd, g_taskbar_created, MSGFLT_ALLOW, nullptr);  // in case we run elevated
+  if (settings_damaged) {  // once: the next save replaces the damaged file
+    NOTIFYICONDATAW balloon = g_nid;
+    balloon.uFlags = NIF_INFO;
+    balloon.dwInfoFlags = NIIF_WARNING;
+    wcscpy_s(balloon.szInfoTitle, L"PhoneCam settings");
+    wcscpy_s(balloon.szInfo, g_settings.paired()
+                                 ? L"The settings file was damaged. The last good copy is in use."
+                                 : L"The settings file was damaged and there is no good copy. Pair the phone again.");
+    Shell_NotifyIconW(NIM_MODIFY, &balloon);
+  }
 
   // Developer shortcuts: --out 1920x1080 sets the camera size, --phone IP connects to that address
   // (still encrypted: the PC must be paired).

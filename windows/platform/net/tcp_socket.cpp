@@ -55,6 +55,9 @@ bool TcpSocket::connect(const std::string& host, std::uint16_t port, int timeout
   ioctlsocket(s, FIONBIO, &nb);
   BOOL on = TRUE;
   setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+  const DWORD send_timeout = kSendTimeoutMs;
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_timeout), sizeof(send_timeout));
+  send_timed_out_ = false;
   sock_ = static_cast<std::uintptr_t>(s);
   return true;
 }
@@ -62,9 +65,15 @@ bool TcpSocket::connect(const std::string& host, std::uint16_t port, int timeout
 bool TcpSocket::send_all(const std::uint8_t* data, std::size_t n) {
   if (!is_open()) return false;
   const SOCKET s = static_cast<SOCKET>(sock_);
+  const ULONGLONG started = GetTickCount64();
   while (n > 0) {
     const int sent = ::send(s, reinterpret_cast<const char*>(data),
                             static_cast<int>(n > 65536 ? 65536 : n), 0);
+    // A trickle of accepted bytes must not extend the wait for ever.
+    if ((sent <= 0 && WSAGetLastError() == WSAETIMEDOUT) || GetTickCount64() - started > kSendTimeoutMs) {
+      send_timed_out_ = true;
+      return false;
+    }
     if (sent <= 0) return false;
     data += sent;
     n -= static_cast<std::size_t>(sent);

@@ -5,6 +5,10 @@
 
 namespace phonecam {
 
+bool audio_format_supported(const PhoneCaps& c) {
+  return !c.has_audio || (c.audio_rate == 48000 && c.audio_channels == 1);
+}
+
 std::optional<PhoneCaps> parse_caps(std::string_view text) {
   try {
     const auto j = nlohmann::json::parse(text.begin(), text.end());

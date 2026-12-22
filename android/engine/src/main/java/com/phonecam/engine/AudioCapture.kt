@@ -3,9 +3,11 @@ package com.phonecam.engine
 import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Process
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicLong
 
@@ -42,18 +44,19 @@ class AudioCapture(
             rec.release()
             throw IllegalStateException("Microphone could not be opened")
         }
+        record = rec // from here on stop() releases it, also if an effect below throws
         if (noiseSuppressor && NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(rec.audioSessionId)?.also { it.enabled = true }
         if (echoCanceler && AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(rec.audioSessionId)?.also { it.enabled = true }
-        record = rec
         rec.startRecording()
         running = true
-        thread = Thread({ loop(rec) }, "phonecam-audio").also {
-            it.priority = Thread.MAX_PRIORITY
-            it.start()
-        }
+        thread = Thread({ loop(rec) }, "phonecam-audio").also { it.start() }
     }
 
     private fun loop(rec: AudioRecord) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        val stamp = AudioTimestamp()
+        var anchorUs: Long? = null // when frame 0 was captured, on the elapsedRealtime clock
+        var framesBefore = 0L
         while (running) {
             val buf = ByteArray(BLOCK_BYTES)
             var got = 0
@@ -67,15 +70,21 @@ class AudioCapture(
             }
             if (!running) return
             blocks.incrementAndGet()
-            // The block just ended now; it started 10 ms ago. Same clock as video.
-            onBlock(buf, SystemClock.elapsedRealtimeNanos() / 1000 - 10_000)
+            if (anchorUs == null && rec.getTimestamp(stamp, AudioTimestamp.TIMEBASE_BOOTTIME) == AudioRecord.SUCCESS) {
+                anchorUs = PhoneClock.audioAnchorUs(stamp.nanoTime, stamp.framePosition, SAMPLE_RATE)
+            }
+            // Until the device reports a timestamp: the block just ended, so it started 10 ms ago.
+            val pts = anchorUs?.let { it + framesBefore * 1_000_000 / SAMPLE_RATE }
+                ?: (SystemClock.elapsedRealtimeNanos() / 1000 - 10_000)
+            framesBefore += BLOCK_SAMPLES
+            onBlock(buf, pts)
         }
     }
 
     fun stop() {
         running = false
         try { record?.stop() } catch (_: Exception) { }
-        thread?.join(500)
+        if (thread !== Thread.currentThread()) thread?.join(500)
         thread = null
         try { ns?.release() } catch (_: Exception) { }
         try { aec?.release() } catch (_: Exception) { }

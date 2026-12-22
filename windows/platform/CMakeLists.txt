@@ -34,3 +34,10 @@ target_compile_definitions(phonecam_platform PUBLIC UNICODE _UNICODE WIN32_LEAN_
 if(MSVC)
   target_compile_options(phonecam_platform PRIVATE /W4 /permissive- /utf-8)
 endif()
+
+if(PHONECAM_BUILD_TESTS)
+  add_executable(phonecam_stalled_phone_test tests/stalled_phone_test.cpp)
+  target_link_libraries(phonecam_stalled_phone_test PRIVATE phonecam_platform)
+  add_test(NAME stalled_phone COMMAND phonecam_stalled_phone_test)
+  set_tests_properties(stalled_phone PROPERTIES TIMEOUT 60)
+endif()

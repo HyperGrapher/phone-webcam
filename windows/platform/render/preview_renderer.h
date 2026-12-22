@@ -39,6 +39,9 @@ class PreviewRenderer {
   ComPtr<IDWriteFactory> dwrite_;
   ComPtr<IDWriteTextFormat> format_;
   float format_dpi_ = 0;
+  // Direct2D target on the swap chain's buffer, made once; released before the buffers are resized.
+  ComPtr<ID2D1RenderTarget> rt_;
+  ComPtr<ID2D1SolidColorBrush> bg_brush_, fg_brush_;
 
   ComPtr<ID3D11VideoProcessorEnumerator> venum_;
   ComPtr<ID3D11VideoProcessor> vp_;

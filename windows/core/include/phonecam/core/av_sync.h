@@ -12,8 +12,9 @@ namespace phonecam {
 ///            - audio output path (device buffer + virtual cable) + user offset
 ///
 /// The constants are estimates for a typical phone; the user's offset corrects the rest.
-/// The result never goes below `kMinAudioTargetMs`, which also protects against network jitter.
-inline constexpr int kMinAudioTargetMs = 40;
+/// The result never goes below `kMinAudioTargetMs`, the least the jitter buffer can hold. A negative
+/// user offset may go down to it, at the price of more gaps on a poor network.
+inline constexpr int kMinAudioTargetMs = 20;
 inline constexpr int kMaxAudioTargetMs = 400;
 inline constexpr int kCameraHandOffMs = 33;       // one frame at 30 fps before an app sees the picture
 inline constexpr int kPhoneVideoExtraLatencyMs = 40;  // camera pipeline + encoder beyond the audio capture

@@ -27,6 +27,8 @@ data class StreamUi(
     /** Show the camera live view on this screen. Off by default: it costs battery and is rarely needed. */
     val showPreview: Boolean = false,
     val loadError: String? = null,
+    /** The stream was started without sound because the microphone permission was refused. */
+    val micRefused: Boolean = false,
 )
 
 class StreamViewModel(app: Application) : AndroidViewModel(app) {
@@ -82,9 +84,12 @@ class StreamViewModel(app: Application) : AndroidViewModel(app) {
         }
         val cam = s.camera ?: return
         val mode = s.mode ?: return
+        val granted = getApplication<Application>().checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        _ui.update { it.copy(micRefused = s.mic && !granted) }
         PhoneCamEngine.start(
             getApplication(),
-            StreamConfig(cam.id, mode.width, mode.height, mode.fps, mode.bitrate, s.mic),
+            StreamConfig(cam.id, mode.width, mode.height, mode.fps, mode.bitrate, s.mic && granted),
         )
     }
 

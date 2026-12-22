@@ -3,8 +3,13 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 
 #include <set>
+
+#ifndef SIO_UDP_CONNRESET  // not in every SDK's mstcpip.h
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 
 #include "../common/clock.h"
 #include "adapters.h"
@@ -27,6 +32,10 @@ std::optional<DiscoveryHit> discover_phone(const Id& pc_id, std::optional<Id> on
   if (s == INVALID_SOCKET) return std::nullopt;
   BOOL on = TRUE;
   setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
+  // An ICMP "port unreachable" for one of the broadcasts must not fail a later recvfrom.
+  BOOL report_reset = FALSE;
+  DWORD returned = 0;
+  WSAIoctl(s, SIO_UDP_CONNRESET, &report_reset, sizeof(report_reset), nullptr, 0, &returned, nullptr, nullptr);
   sockaddr_in any{};
   any.sin_family = AF_INET;
   any.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -35,8 +44,8 @@ std::optional<DiscoveryHit> discover_phone(const Id& pc_id, std::optional<Id> on
     return std::nullopt;
   }
 
-  // Limited broadcast leaves through only one adapter, so also send to each subnet broadcast address,
-  // each from its own interface (otherwise a VPN or virtual adapter can swallow the packet).
+  // Limited broadcast leaves through only one adapter (a VPN or virtual one can swallow it), so also
+  // send to each subnet broadcast address, which is routed to its own adapter. One socket serves all.
   const Bytes query = make_discovery_query(pc_id);
   std::set<std::string> targets{"255.255.255.255"};
   for (const auto& a : local_ipv4_addresses()) targets.insert(a.broadcast);

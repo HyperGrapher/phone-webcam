@@ -11,6 +11,7 @@ import com.phonecam.engine.pairing.PairingStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.TimeUnit
 
 /**
  * Public API of the engine (plain Kotlin, no UI framework). The UI collects [state] and [stats]; capture,
@@ -40,14 +41,24 @@ object PhoneCamEngine {
     }
 
     /**
-     * Pairs with the PC whose QR text this is. Returns false when the text is not a valid PhoneCam pairing
-     * code; a new code replaces the old pairing.
+     * Pairs with the PC whose QR text this is; a new code replaces the old pairing and restarts a running
+     * stream. Returns null on success, else what to tell the user.
      */
-    fun pair(context: Context, qrText: String): Boolean {
-        val qr = PairingQr.parse(qrText) ?: return false
-        store(context).save(qr)
+    fun pair(context: Context, qrText: String): String? {
+        val qr = PairingQr.parse(qrText)
+            ?: return "That is not a PhoneCam pairing code. Show the code from the PC app's Pair phone window."
+        try {
+            store(context).save(qr)
+        } catch (e: Exception) {
+            return "This phone could not store the pairing key (${e.javaClass.simpleName}). Restart the phone and try again."
+        }
         _pairing.value = PairingInfo(qr.pcName)
-        return true
+        val running = pendingConfig
+        if (activeEngine != null && running != null) { // the running stream still expects the old PC
+            stop(context)
+            start(context, running)
+        }
+        return null
     }
 
     fun unpair(context: Context) {
@@ -69,7 +80,10 @@ object PhoneCamEngine {
     }
 
     fun stop(context: Context) {
-        if (!_state.value.isLive()) return
+        if (activeEngine == null) { // nothing runs (the service died): do not stay "live" for ever
+            if (_state.value.isLive()) publish(EngineStatus())
+            return
+        }
         context.startService(Intent(context, StreamService::class.java).setAction(StreamService.ACTION_STOP))
     }
 
@@ -82,7 +96,11 @@ object PhoneCamEngine {
     /** Called by the UI when its preview SurfaceView has a valid Surface (null when it goes away). */
     fun setPreviewSurface(surface: Surface?) {
         previewSurface = surface
-        activeEngine?.updatePreview(surface)
+        val applied = activeEngine?.updatePreview(surface)
+        // A Surface that is going away must be out of the camera session before surfaceDestroyed returns.
+        if (surface == null) {
+            try { applied?.await(500, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { }
+        }
     }
 
     // ---- internals shared with StreamService / StreamEngine ----

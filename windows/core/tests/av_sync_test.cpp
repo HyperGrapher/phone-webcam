@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "phonecam/core/av_sync.h"
+#include "phonecam/core/caps.h"
 
 using namespace phonecam;
 
@@ -39,4 +40,18 @@ TEST_CASE("VB-CABLE detection") {
   CHECK(classify_mic_setup(speakers, cable_rec).state == MicSetup::CableMissing);
   // Case does not matter.
   CHECK(classify_mic_setup(cable_play, {"phonemic OUTPUT (VB-Audio Virtual Cable)"}).state == MicSetup::Ready);
+}
+
+TEST_CASE("only 48 kHz mono phone audio is played") {
+  PhoneCaps c;
+  CHECK(audio_format_supported(c));  // no audio at all
+  c.has_audio = true;
+  c.audio_rate = 48000;
+  c.audio_channels = 1;
+  CHECK(audio_format_supported(c));
+  c.audio_channels = 2;
+  CHECK_FALSE(audio_format_supported(c));
+  c.audio_channels = 1;
+  c.audio_rate = 44100;
+  CHECK_FALSE(audio_format_supported(c));
 }

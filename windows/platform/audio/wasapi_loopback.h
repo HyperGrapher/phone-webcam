@@ -26,7 +26,7 @@ class WasapiLoopback {
   const std::wstring& endpoint_id() const { return id_; }
 
  private:
-  void run();
+  void run(HANDLE ready);
 
   std::thread thread_;
   std::atomic<bool> stop_{false}, running_{false}, failed_{false};

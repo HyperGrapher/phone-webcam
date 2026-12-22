@@ -11,7 +11,8 @@ import org.junit.Test
 
 class OutQueueTest {
     private var now = 0L
-    private fun q() = OutQueue(videoMaxAgeMs = 150, audioMaxAgeMs = 500, clockMs = { now })
+    private var requests = 0
+    private fun q() = OutQueue(videoMaxAgeMs = 150, audioMaxAgeMs = 500, onKeyframeNeeded = { requests++ }, clockMs = { now })
     private val key = FrameFlags.KEYFRAME
 
     @Test
@@ -24,19 +25,52 @@ class OutQueueTest {
     }
 
     @Test
-    fun staleVideoDropsUntilNextKeyframeAndAsksForOne() {
+    fun aStallAsksForOneKeyframeWhichEndsTheWait() {
         val q = q()
         q.offer(FrameType.VIDEO, key, 1, byteArrayOf())
-        now = 200
-        q.offer(FrameType.VIDEO, 0, 2, byteArrayOf())    // oldest video is 200 ms old: drop + wait for key
-        q.offer(FrameType.VIDEO, 0, 3, byteArrayOf())    // still waiting
-        assertEquals(2L, q.droppedVideo)
-        assertTrue(q.takeKeyframeRequest())
-        assertFalse(q.takeKeyframeRequest())
-        q.offer(FrameType.VIDEO, key, 4, byteArrayOf())  // a keyframe is always accepted
-        q.offer(FrameType.VIDEO, 0, 5, byteArrayOf())    // age of oldest (200 ms) is still stale
+        var pts = 2L
+        for (t in 200L..500L step 33) { // the writer is stuck for 300 ms
+            now = t
+            q.offer(FrameType.VIDEO, 0, pts++, byteArrayOf())
+        }
+        assertEquals(1, requests)
+        q.offer(FrameType.VIDEO, key, 100, byteArrayOf()) // replaces the stale video
+        q.offer(FrameType.VIDEO, 0, 101, byteArrayOf())   // and the stream goes on
+        assertEquals(100L, q.take()!!.ptsUs)
+        assertEquals(101L, q.take()!!.ptsUs)
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun aLongWaitAsksAgainAfterHalfASecond() {
+        val q = q()
+        q.offer(FrameType.VIDEO, key, 1, byteArrayOf())
+        for (t in listOf(200L, 400L, 699L, 700L)) {
+            now = t
+            q.offer(FrameType.VIDEO, 0, t, byteArrayOf())
+        }
+        assertEquals(2, requests)
+    }
+
+    @Test
+    fun controlAndPongOvertakeMedia() {
+        val q = q()
+        q.offer(FrameType.VIDEO, key, 1, byteArrayOf())
+        q.offer(FrameType.AUDIO, 0, 2, byteArrayOf())
+        q.offer(FrameType.PONG, 0, 3, byteArrayOf())
+        q.offer(FrameType.CONTROL, 0, 4, byteArrayOf())
+        assertEquals(listOf(3L, 4L, 1L, 2L), List(4) { q.take()!!.ptsUs })
+    }
+
+    @Test
+    fun theQueueIsCappedInBytes() {
+        val q = OutQueue(maxBytes = 1000, onKeyframeNeeded = { requests++ }, clockMs = { now })
+        q.offer(FrameType.VIDEO, key, 1, ByteArray(600))
+        q.offer(FrameType.VIDEO, 0, 2, ByteArray(600)) // too much: video goes, until a keyframe
+        q.offer(FrameType.VIDEO, 0, 3, ByteArray(1))
+        assertEquals(1, requests)
         assertEquals(3L, q.droppedVideo)
-        assertEquals(1L, q.take()!!.ptsUs)
+        q.offer(FrameType.VIDEO, key, 4, ByteArray(600))
         assertEquals(4L, q.take()!!.ptsUs)
     }
 
@@ -53,7 +87,7 @@ class OutQueueTest {
     }
 
     @Test
-    fun audioDroppedOnlyBeyondHalfSecond() {
+    fun theOldestAudioIsDroppedBeyondHalfASecond() {
         val q = q()
         q.offer(FrameType.AUDIO, 0, 1, byteArrayOf())
         now = 499
@@ -62,6 +96,8 @@ class OutQueueTest {
         now = 600
         q.offer(FrameType.AUDIO, 0, 3, byteArrayOf())
         assertEquals(1L, q.droppedAudio)
+        assertEquals(2L, q.take()!!.ptsUs)
+        assertEquals(3L, q.take()!!.ptsUs)
     }
 
     @Test

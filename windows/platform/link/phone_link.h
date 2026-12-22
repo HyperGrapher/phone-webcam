@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "phonecam/core/au_queue.h"
 #include "phonecam/core/caps.h"
@@ -31,6 +32,8 @@ enum class LinkProblem {
   PhoneRefused,     // the phone closed the connection during the handshake (paired with another PC?)
   OtherPhone,       // a phone with a different id answered; this PC is paired with another phone
   ProtocolError,    // garbage or failed authentication after the handshake
+  SendStalled,      // the phone stopped reading what we send
+  Internal,         // the link thread hit an error (crypto, memory)
 };
 
 struct LinkConfig {
@@ -72,6 +75,8 @@ class PhoneLink {
 
   void start(const LinkConfig& config, std::function<void(const LinkConnected&)> on_connected = {});
   void stop();
+  /// Tells the link thread to end without waiting for it. start() or stop() joins it later.
+  void request_stop() { stop_ = true; }
 
   /// Phone audio (mono s16 at 48 kHz) as it arrives; `reset` runs when a new connection starts.
   /// Both run on the link thread. Set before start().
@@ -92,9 +97,10 @@ class PhoneLink {
 
  private:
   void run();
+  void run_attempts();
   /// One connection, from TCP connect to the end. Returns true if the handshake succeeded.
   bool run_connection(const std::string& host, std::uint16_t port, const std::string& phone_name);
-  void handle_frame(const Frame& f, std::int64_t now_us, bool& want_keyframe);
+  void handle_frame(Frame& f, std::int64_t now_us, bool& want_keyframe);
   void set_state(LinkState s, const std::string& host = {});
   void set_problem(LinkProblem p);
   bool sleep_ms(int ms);  // false when stopping
@@ -103,6 +109,7 @@ class PhoneLink {
   std::function<void(const LinkConnected&)> on_connected_;
   AudioSink audio_sink_;
   std::function<void()> audio_reset_;
+  std::vector<std::int16_t> pcm_;  // link thread: the audio block being handed on
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> keyframe_requested_{false};

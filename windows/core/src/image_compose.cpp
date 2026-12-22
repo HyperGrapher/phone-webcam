@@ -7,13 +7,17 @@
 
 namespace phonecam {
 
-void compose_dib(const std::uint8_t* src, int sw, int sh, std::uint8_t* dib, int dw, int dh) {
+void compose_dib(const std::uint8_t* src, int sw, int sh, std::uint8_t* dib, int dw, int dh,
+                 bool top_down) {
   if (!src || !dib || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
   const std::size_t stride = dib_stride(dw);
+  const auto dib_row = [dh, top_down](int y) {
+    return static_cast<std::size_t>(top_down ? y : dh - 1 - y);
+  };
   if (sw == dw && sh == dh) {
     const std::size_t row = static_cast<std::size_t>(sw) * 3;
     for (int y = 0; y < dh; ++y) {
-      std::memcpy(dib + stride * static_cast<std::size_t>(dh - 1 - y),
+      std::memcpy(dib + stride * dib_row(y),
                   src + row * static_cast<std::size_t>(y), row);
     }
     return;
@@ -28,7 +32,7 @@ void compose_dib(const std::uint8_t* src, int sw, int sh, std::uint8_t* dib, int
   for (int x = 0; x < tw; ++x) xmap[static_cast<std::size_t>(x)] = x * sw / tw;
   for (int y = 0; y < th; ++y) {
     const std::uint8_t* srow = src + static_cast<std::size_t>(y * sh / th) * sw * 3;
-    std::uint8_t* drow = dib + stride * static_cast<std::size_t>(dh - 1 - (oy + y)) +
+    std::uint8_t* drow = dib + stride * dib_row(oy + y) +
                          static_cast<std::size_t>(ox) * 3;
     for (int x = 0; x < tw; ++x) {
       const std::uint8_t* p = srow + static_cast<std::size_t>(xmap[static_cast<std::size_t>(x)]) * 3;

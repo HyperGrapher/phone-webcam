@@ -7,6 +7,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Set by the release workflow; shown by the app and in the file properties of PhoneCam.exe.
+set(PHONECAM_VERSION "0.0-local" CACHE STRING "Version of this build, for example 0.0.5 or dev-pr7")
+if(NOT PHONECAM_VERSION MATCHES "^[0-9A-Za-z._+-]+$")
+  message(FATAL_ERROR "PHONECAM_VERSION may only hold letters, digits and . _ + -")
+endif()
+
 option(PHONECAM_BUILD_TESTS "Build unit tests" ON)
 
 if(PHONECAM_BUILD_TESTS)

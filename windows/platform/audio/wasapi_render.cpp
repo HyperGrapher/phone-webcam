@@ -20,16 +20,18 @@ bool WasapiRender::open(const std::wstring& endpoint_id, PullFn pull) {
   failed_ = false;
   start_ok_ = false;
   ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  thread_ = std::thread([this] { run(); });
-  WaitForSingleObject(ready_, 5000);
-  CloseHandle(ready_);
-  ready_ = nullptr;
-  if (!start_ok_) {
+  thread_ = std::thread([this, ready = ready_] { run(ready); });
+  const bool signalled = WaitForSingleObject(ready_, 5000) == WAIT_OBJECT_0;
+  // start_ok_ and error_ belong to the thread until it has signalled or ended.
+  const bool ok = signalled && start_ok_;
+  if (!ok) {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
-    return false;
+    if (!signalled) error_ = L"the audio device did not start in time";
   }
-  return true;
+  CloseHandle(ready_);  // only now: a thread that was late has set it before ending
+  ready_ = nullptr;
+  return ok;
 }
 
 void WasapiRender::close() {
@@ -38,14 +40,14 @@ void WasapiRender::close() {
   running_ = false;
 }
 
-void WasapiRender::run() {
+void WasapiRender::run(HANDLE ready) {
   const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
   HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   auto fail = [&](const wchar_t* what, HRESULT hr) {
     wchar_t buf[160];
     swprintf_s(buf, L"%s (0x%08X)", what, static_cast<unsigned>(hr));
     error_ = buf;
-    SetEvent(ready_);
+    SetEvent(ready);
   };
 
   ComPtr<IMMDeviceEnumerator> en;
@@ -100,15 +102,15 @@ void WasapiRender::run() {
   buffer_ms_ = static_cast<int>(buffer_frames * 1000ull / 48000);
   start_ok_ = true;
   running_ = true;
-  SetEvent(ready_);
+  SetEvent(ready);
 
   DWORD task = 0;
   HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
 
   while (!stop_) {
     const DWORD w = WaitForSingleObject(event, 200);
-    if (w == WAIT_TIMEOUT) continue;
-    if (w != WAIT_OBJECT_0) break;
+    // A device that went away may simply stop signalling, so a timeout asks it too.
+    if (w != WAIT_OBJECT_0 && w != WAIT_TIMEOUT) break;
     UINT32 padding = 0;
     hr = client->GetCurrentPadding(&padding);
     if (FAILED(hr)) {  // AUDCLNT_E_DEVICE_INVALIDATED: the cable was removed or its driver restarted

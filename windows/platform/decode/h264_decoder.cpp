@@ -149,17 +149,37 @@ bool H264Decoder::decode(const std::uint8_t* data, std::size_t n, std::int64_t p
 }
 
 bool H264Decoder::upload_software(IMFMediaBuffer* buf, DecodedFrame& out) {
+  // A 2D buffer knows its real row pitch; the media type's default stride can differ from it.
+  ComPtr<IMF2DBuffer> two_d;
   BYTE* p = nullptr;
-  DWORD max_len = 0, cur_len = 0;
-  if (FAILED(buf->Lock(&p, &max_len, &cur_len))) return false;
-  const std::size_t y_size = static_cast<std::size_t>(stride_) * coded_height_;
-  if (cur_len < y_size + static_cast<std::size_t>(stride_) * (coded_height_ / 2)) {
-    buf->Unlock();
-    return false;
+  std::size_t pitch = stride_;
+  if (SUCCEEDED(buf->QueryInterface(__uuidof(IMF2DBuffer), two_d.PutVoid()))) {
+    LONG real = 0;
+    if (FAILED(two_d->Lock2D(&p, &real))) return false;
+    if (real < width_) {
+      two_d->Unlock2D();
+      return false;
+    }
+    pitch = static_cast<std::size_t>(real);
+  } else {
+    DWORD max_len = 0, cur_len = 0;
+    if (FAILED(buf->Lock(&p, &max_len, &cur_len))) return false;
+    if (cur_len < pitch * coded_height_ + pitch * (coded_height_ / 2)) {
+      buf->Unlock();
+      return false;
+    }
   }
+  const std::size_t y_size = pitch * coded_height_;
+  auto unlock = [&] {
+    if (two_d) {
+      two_d->Unlock2D();
+    } else {
+      buf->Unlock();
+    }
+  };
   sw_bgra_.resize(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4);
-  nv12_to_bgra(p, stride_, p + y_size, stride_, width_, height_, sw_bgra_.data());
-  buf->Unlock();
+  nv12_to_bgra(p, static_cast<int>(pitch), p + y_size, static_cast<int>(pitch), width_, height_, sw_bgra_.data());
+  unlock();
 
   D3D11_TEXTURE2D_DESC d{};
   if (sw_texture_) sw_texture_->GetDesc(&d);
@@ -251,7 +271,7 @@ H264Decoder::Result H264Decoder::get_output(DecodedFrame& out) {
       }
       return Result::Error;
     }
-    // Software MFT (or hardware MFT that returned system memory).
+    // Software MFT (or hardware MFT that returned system memory). With one buffer this is that buffer.
     ComPtr<IMFMediaBuffer> contiguous;
     if (FAILED(sample->ConvertToContiguousBuffer(contiguous.Put()))) return Result::Error;
     if (!upload_software(contiguous.Get(), out)) return Result::Error;

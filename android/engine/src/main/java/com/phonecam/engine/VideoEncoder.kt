@@ -6,10 +6,13 @@ import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
 import com.phonecam.engine.caps.CapsProbe
 import com.phonecam.engine.protocol.FrameFlags
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -23,9 +26,12 @@ class VideoEncoder(
     private val bitrate: Int,
     private val onFrame: (data: ByteArray, ptsUs: Long, flags: Int) -> Unit,
     private val onError: (String) -> Unit,
+    /** elapsedRealtime minus the clock of the camera's timestamps, microseconds. */
+    private val ptsOffsetUs: Long = 0,
 ) {
     private var codec: MediaCodec? = null
     private var thread: HandlerThread? = null
+    @Volatile private var stopped = false
     @Volatile private var config: ByteArray? = null
     val framesOut = AtomicLong()
     val bytesOut = AtomicLong()
@@ -39,8 +45,13 @@ class VideoEncoder(
             c.configure(withProfile(format), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
             // Some encoders reject an explicit profile; the default is Baseline-compatible for most.
-            c.reset()
-            c.configure(baseFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                c.reset()
+                c.configure(baseFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (second: Exception) {
+                c.release()
+                throw second
+            }
         }
         val t = HandlerThread("phonecam-encoder").also { it.start() }
         thread = t
@@ -95,50 +106,57 @@ class VideoEncoder(
         try { codec?.setParameters(b) } catch (_: IllegalStateException) { }
     }
 
+    /** Stops on the encoder's own thread, so no output callback is running on a released codec. */
     fun stop() {
+        stopped = true
         val c = codec
         codec = null
-        try { c?.stop() } catch (_: Exception) { }
-        try { c?.release() } catch (_: Exception) { }
-        thread?.quitSafely()
+        val t = thread
         thread = null
+        val release = Runnable {
+            try { c?.stop() } catch (_: Exception) { }
+            try { c?.release() } catch (_: Exception) { }
+        }
+        val done = CountDownLatch(1)
+        if (t != null && t.looper != Looper.myLooper() && Handler(t.looper).post { release.run(); done.countDown() }) {
+            try { done.await(2, TimeUnit.SECONDS) } catch (_: InterruptedException) { }
+        } else {
+            release.run()
+        }
+        t?.quitSafely()
     }
 
     private val callback = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit // Surface input
 
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            if (stopped) return
             try {
                 val buf = codec.getOutputBuffer(index)
                 if (buf != null && info.size > 0) {
                     buf.position(info.offset)
                     buf.limit(info.offset + info.size)
-                    val data = ByteArray(info.size)
-                    buf.get(data)
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                        config = data
+                        config = ByteArray(info.size).also { buf.get(it) }
                     } else {
                         val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                        val cfg = config
-                        val out: ByteArray
+                        // SPS/PPS and the keyframe go into one array, copied once.
+                        val cfg = if (key) config else null
+                        val prefix = cfg?.size ?: 0
+                        val out = ByteArray(prefix + info.size)
+                        cfg?.copyInto(out)
+                        buf.get(out, prefix, info.size)
                         var flags = 0
-                        if (key) {
-                            flags = FrameFlags.KEYFRAME
-                            if (cfg != null) {
-                                out = cfg + data
-                                flags = flags or FrameFlags.CONFIG
-                            } else {
-                                out = data
-                            }
-                        } else {
-                            out = data
-                        }
+                        if (key) flags = FrameFlags.KEYFRAME
+                        if (cfg != null) flags = flags or FrameFlags.CONFIG
                         framesOut.incrementAndGet()
                         bytesOut.addAndGet(out.size.toLong())
-                        // Phone monotonic clock in microseconds (shared with audio).
-                        onFrame(out, SystemClock.elapsedRealtimeNanos() / 1000, flags)
+                        // When the camera took the picture, on the clock audio and pong use.
+                        onFrame(out, PhoneClock.videoPtsUs(info.presentationTimeUs, ptsOffsetUs, SystemClock.elapsedRealtimeNanos() / 1000), flags)
                     }
                 }
+            } catch (_: IllegalStateException) {
+                if (!stopped) this@VideoEncoder.onError("Encoder stopped unexpectedly")
             } finally {
                 try { codec.releaseOutputBuffer(index, false) } catch (_: IllegalStateException) { }
             }

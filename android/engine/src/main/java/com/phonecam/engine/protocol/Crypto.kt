@@ -51,6 +51,21 @@ object Crypto {
         return c.doFinal(plaintext)
     }
 
+    /** Seals many messages with one key: one Cipher, no intermediate arrays. Not thread-safe. */
+    class GcmSealer(key: ByteArray) {
+        private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        private val spec = SecretKeySpec(key, "AES")
+
+        /** Writes encrypt([first] || [second]) || tag to [out] at [outOff]. A nonce must never repeat. */
+        fun seal(nonce: ByteArray, aad: ByteArray, aadOff: Int, aadLen: Int, first: ByteArray, second: ByteArray, out: ByteArray, outOff: Int) {
+            cipher.init(Cipher.ENCRYPT_MODE, spec, GCMParameterSpec(GCM_TAG_SIZE * 8, nonce))
+            cipher.updateAAD(aad, aadOff, aadLen)
+            var off = outOff
+            off += cipher.update(first, 0, first.size, out, off)
+            cipher.doFinal(second, 0, second.size, out, off)
+        }
+    }
+
     /** [ciphertextAndTag] is ciphertext || tag. Returns null if authentication fails. */
     fun aes256GcmOpen(key: ByteArray, nonce: ByteArray, aad: ByteArray, ciphertextAndTag: ByteArray): ByteArray? {
         return try {

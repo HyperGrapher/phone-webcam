@@ -56,6 +56,9 @@ void PreviewRenderer::resize(UINT w, UINT h) {
   if (!swap_ || (w == width_ && h == height_)) return;
   width_ = w;
   height_ = h;
+  bg_brush_.Reset();
+  fg_brush_.Reset();
+  rt_.Reset();  // ResizeBuffers fails while anything still holds a buffer
   swap_->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
   vp_.Reset();
   venum_.Reset();
@@ -145,14 +148,19 @@ bool PreviewRenderer::blit(const DecodedFrame& f) {
 }
 
 void PreviewRenderer::draw_overlay(const std::wstring& text) {
-  ComPtr<IDXGISurface> surf;
-  if (FAILED(swap_->GetBuffer(0, __uuidof(IDXGISurface), surf.PutVoid()))) return;
-  D2D1_RENDER_TARGET_PROPERTIES props{};
-  props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
-  props.pixelFormat = {DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED};
-  props.dpiX = props.dpiY = 96.0f;
-  ComPtr<ID2D1RenderTarget> rt;
-  if (FAILED(d2d_->CreateDxgiSurfaceRenderTarget(surf.Get(), &props, rt.Put()))) return;
+  if (!rt_) {
+    // With a flip-model swap chain, buffer 0 always stands for the current back buffer.
+    ComPtr<IDXGISurface> surf;
+    if (FAILED(swap_->GetBuffer(0, __uuidof(IDXGISurface), surf.PutVoid()))) return;
+    D2D1_RENDER_TARGET_PROPERTIES props{};
+    props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+    props.pixelFormat = {DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED};
+    props.dpiX = props.dpiY = 96.0f;
+    if (FAILED(d2d_->CreateDxgiSurfaceRenderTarget(surf.Get(), &props, rt_.Put()))) return;
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0x1e2125, 0.82f), bg_brush_.Put());
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0xe8eaed), fg_brush_.Put());
+  }
+  if (!bg_brush_ || !fg_brush_) return;
 
   const float scale = std::max(1.0f, static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f);
   if (!format_ || format_dpi_ != scale) {
@@ -173,15 +181,14 @@ void PreviewRenderer::draw_overlay(const std::wstring& text) {
   DWRITE_TEXT_METRICS m{};
   layout->GetMetrics(&m);
 
-  ComPtr<ID2D1SolidColorBrush> bg, fg;
-  rt->CreateSolidColorBrush(D2D1::ColorF(0x1e2125, 0.82f), bg.Put());
-  rt->CreateSolidColorBrush(D2D1::ColorF(0xe8eaed), fg.Put());
-  if (!bg || !fg) return;
-  rt->BeginDraw();
-  rt->FillRectangle(D2D1::RectF(pad / 2, pad / 2, pad * 1.5f + m.width, pad * 1.5f + m.height),
-                    bg.Get());
-  rt->DrawTextLayout(D2D1::Point2F(pad, pad), layout.Get(), fg.Get());
-  rt->EndDraw();
+  rt_->BeginDraw();
+  rt_->FillRectangle(D2D1::RectF(pad / 2, pad / 2, pad * 1.5f + m.width, pad * 1.5f + m.height), bg_brush_.Get());
+  rt_->DrawTextLayout(D2D1::Point2F(pad, pad), layout.Get(), fg_brush_.Get());
+  if (FAILED(rt_->EndDraw())) {  // recreate on the next picture
+    bg_brush_.Reset();
+    fg_brush_.Reset();
+    rt_.Reset();
+  }
 }
 
 bool PreviewRenderer::present(const DecodedFrame* frame, const std::wstring& overlay) {

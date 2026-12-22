@@ -15,6 +15,17 @@ bool CameraOutput::open(int width, int height, float fps) {
   return camera_ != nullptr;
 }
 
+const wchar_t* CameraOutput::error_text() const {
+  switch (pcam::sender::LastCreateError()) {
+    case pcam::CreateError::AlreadyRunning:
+      return L"another program is already sending to the PhoneCam camera";
+    case pcam::CreateError::MappingTooSmall:
+      return L"Close all video apps once, then start PhoneCam again";
+    default:
+      return L"the camera's shared memory could not be created";
+  }
+}
+
 void CameraOutput::close() {
   if (camera_) {
     pcam::sender::DeleteCamera(camera_);
